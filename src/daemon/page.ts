@@ -69,6 +69,11 @@ const HIT_TEST = `function(px, py) {
   for (let node = hit; node; node = node.parentNode || node.host) if (node === this) return "";
   return "<" + __apart.describe(hit) + ">";
 }`;
+const HAS_FOCUS = `function() {
+  let active = this.ownerDocument.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  return active === this || (active !== null && this.contains(active));
+}`;
 const MAX_FRAMES_PER_SNAPSHOT = 20;
 const MAX_FRAME_DEPTH = 4;
 const CHILD_FRAME_MAX_ENTRIES = 500;
@@ -276,6 +281,8 @@ export class Page {
   private overlaySyncing = false;
   private overlayOff: (() => void) | null = null;
   private cursorAt: { x: number; y: number } | null = null;
+  private lastMouse = { x: 0, y: 0 };
+  private downloadSaves: Promise<unknown> = Promise.resolve();
   private actionDepth = 0;
   private heldInputs = new Set<string>();
   private closing = false;
@@ -287,7 +294,7 @@ export class Page {
   private downloadStaging: string | null = null;
   private downloads = new Map<string, { settle: (source: string | Error) => void }>();
   private lastTree: string | null = null;
-  private loadWaiters = new Set<() => void>();
+  private loadWaiters = new Map<() => void, (error: Error) => void>();
   private detached = false;
   private readonly unsubscribe: () => void;
 
@@ -311,7 +318,7 @@ export class Page {
       move: (x, y) => this.mouseMove(x, y),
       wheel: async (deltaX, deltaY) => {
         await this.inputGate();
-        await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 0, y: 0, deltaX, deltaY });
+        await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: this.lastMouse.x, y: this.lastMouse.y, deltaX, deltaY });
       },
     };
   }
@@ -350,7 +357,7 @@ export class Page {
     const opts = typeof options === "number" ? { timeout: options } : typeof options === "function" ? { predicate: options } : options;
     const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
     this.listenersFor(event);
-    return new Promise((resolve, reject) => {
+    const waiting = new Promise((resolve, reject) => {
       const cancel = this.control.timer(timeout, () => {
         this.off(event, listener);
         reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for a ${event}`));
@@ -364,6 +371,8 @@ export class Page {
       (listener as Listener & { passive?: boolean }).passive = true;
       this.on(event, listener);
     });
+    waiting.catch(() => undefined);
+    return waiting;
   }
 
   waitForDownload(options: { timeout?: number } = {}): Promise<Download> {
@@ -392,6 +401,7 @@ export class Page {
   async send<T = Record<string, any>>(method: string, params: CdpParams = {}, sessionId?: string): Promise<T> {
     if (this.detached) throw new Error(`Tab ${this.targetId} is closed`);
     if (method === "Input.dispatchMouseEvent" || method === "Input.dispatchKeyEvent") this.trackHeld(method, params, sessionId);
+    if (method === "Input.dispatchMouseEvent" && !sessionId && params.type !== "mouseWheel") this.lastMouse = { x: Number(params.x) || 0, y: Number(params.y) || 0 };
     if (method === "Input.dispatchMouseEvent" && this.overlayTimer) {
       if (params.type === "mousePressed") await this.showPointer(params, sessionId, true);
       else if (params.type === "mouseMoved") void this.showPointer(params, sessionId, false);
@@ -678,7 +688,7 @@ export class Page {
     } else await this.stopOverlay(false);
     this.detached = true;
     this.unsubscribe();
-    this.failLoadWaiters();
+    this.abandonLoadWaiters(`Tab ${this.targetId} closed before the page loaded`);
     this.failDownloads(new Error("The tab closed before the download finished"));
     if (this.ownership === "owned") await this.bridge.request("tabs.close", { tabId: this.tabId }).catch(() => undefined);
     else await this.bridge.request("debugger.detach", { tabId: this.tabId }).catch(() => undefined);
@@ -691,7 +701,7 @@ export class Page {
     await this.stopOverlay(true);
     this.detached = true;
     this.unsubscribe();
-    this.failLoadWaiters();
+    this.abandonLoadWaiters(`Tab ${this.targetId} was released before the page loaded`);
     this.failDownloads(new Error("The script ended before the download finished"));
     await this.bridge.request("tabs.release", { tabId: this.tabId, ...(agent ? { agent } : {}), ...(agent && agentPid ? { agentPid } : {}) }).catch(() => undefined);
   }
@@ -979,13 +989,17 @@ export class Page {
     } else if (this.downloadMode === null) {
       settle(new Error("Downloads are not available here. Reload the apart extension in chrome://extensions, then run apart daemon restart."));
     }
-    const saved = source.then(async (from) => {
-      const dir = path.join(this.runDir, "downloads");
-      await fs.mkdir(dir, { recursive: true });
-      const destination = await uniquePath(dir, suggestedFilename);
-      if (this.downloadMode === "direct") await moveFile(from, destination);
-      else await fs.copyFile(from, destination);
-      return destination;
+    const saved = source.then((from) => {
+      const placed = this.downloadSaves.then(async () => {
+        const dir = path.join(this.runDir, "downloads");
+        await fs.mkdir(dir, { recursive: true });
+        const destination = await uniquePath(dir, suggestedFilename);
+        if (this.downloadMode === "direct") await moveFile(from, destination);
+        else await fs.copyFile(from, destination);
+        return destination;
+      });
+      this.downloadSaves = placed.catch(() => undefined);
+      return placed;
     }).finally(() => this.downloads.delete(guid));
     void this.emitEvent("download", new Download({ url, suggestedFilename }, saved, this.runDir));
   }
@@ -1148,14 +1162,23 @@ export class Page {
         this.loadWaiters.delete(settle);
         reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${what}`));
       });
-      this.loadWaiters.add(settle);
+      this.loadWaiters.set(settle, (error) => {
+        cancelTimer();
+        this.loadWaiters.delete(settle);
+        reject(error);
+      });
     });
     promise.catch(() => undefined);
     return { promise, cancel: settle };
   }
 
   private failLoadWaiters(): void {
-    for (const waiter of this.loadWaiters) waiter();
+    for (const waiter of Array.from(this.loadWaiters.keys())) waiter();
+    this.loadWaiters.clear();
+  }
+
+  private abandonLoadWaiters(reason: string): void {
+    for (const reject of Array.from(this.loadWaiters.values())) reject(new Error(reason));
     this.loadWaiters.clear();
   }
 
@@ -1251,7 +1274,7 @@ export class Page {
         void this.stopOverlay(false);
         if (this.control.pausedBy(this) && this.control.resume()) this.log("[resumed: the paused tab closed]");
         this.unsubscribe();
-        this.failLoadWaiters();
+        this.abandonLoadWaiters(`Tab ${this.targetId} closed before the page loaded`);
         this.failDownloads(new Error("The tab closed before the download finished"));
         break;
     }
@@ -1313,9 +1336,16 @@ export class Locator {
     }
     const deadline = this.page.control.now() + timeout;
     for (let attempt = 0; ; attempt++) {
-      const handle = await this.query().catch(() => null);
+      let handle: Handle | null;
+      try {
+        handle = await this.query();
+      } catch (error) {
+        if (this.page.isClosed() || this.page.control.now() > deadline) throw error;
+        await sleep(POLL_INTERVALS_MS[Math.min(attempt, POLL_INTERVALS_MS.length - 1)]);
+        continue;
+      }
       if (!handle) return;
-      const visible = state === "hidden" ? await this.call(handle, "function(){ return __apart.visible(this) }") : true;
+      const visible = state === "hidden" ? await this.call(handle, "function(){ return __apart.visible(this) }").catch(() => false) : true;
       await this.releaseHandle(handle);
       if (state === "hidden" && !visible) return;
       if (this.page.control.now() > deadline) throw new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`);
@@ -1337,7 +1367,7 @@ export class Locator {
         await sleep(POLL_INTERVALS_MS[Math.min(attempt, POLL_INTERVALS_MS.length - 1)]);
         point = await this.clickPoint(handle, options.position, true);
       }
-      const modifiers = (options.modifiers ?? []).reduce((bits, name) => bits | keyDescriptor(`${name}+a`).modifiers & ~8, 0);
+      const modifiers = (options.modifiers ?? []).reduce((bits, name) => bits | keyDescriptor(`${name}+a`).modifiers, 0);
       if (await this.page.gate()) throw new PausedMidAction();
       await this.page.mouseClick(point.x, point.y, { button: options.button, clickCount: options.clickCount, modifiers }, handle.ctx?.sessionId);
     }, options.timeout);
@@ -1370,6 +1400,7 @@ export class Locator {
         if (tag === "input" || tag === "textarea") {
           const type = (this.type || "text").toLowerCase();
           if (unfillable.includes(type)) return "unfillable";
+          if (this.disabled || this.readOnly) return "locked";
           if (viaSetter.includes(type)) {
             const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), "value")?.set;
             if (setter) setter.call(this, value); else this.value = value;
@@ -1393,6 +1424,8 @@ export class Locator {
         return "unfillable";
       }`, [value, UNFILLABLE_INPUTS, SETTER_INPUTS])) as string;
       if (mode === "unfillable") throw new Error(`${this.describe()} is not an input, textarea or contenteditable element`);
+      if (mode === "locked") throw new Error(`${this.describe()} is disabled or read-only, so it cannot be filled`);
+      if (mode === "text" && !(await this.call(handle, HAS_FOCUS))) throw new Error(`${this.describe()} did not take focus, so apart did not type into it`);
       if (mode !== "text") return;
       if (value === "") await this.page.pressKey("Delete");
       else await this.page.insertText(value);
@@ -1406,6 +1439,7 @@ export class Locator {
   async type(text: string, options: { timeout?: number } = {}): Promise<void> {
     await this.withElement(async (handle) => {
       await this.call(handle, "function(){ this.focus(); }");
+      if (!(await this.call(handle, HAS_FOCUS))) throw new Error(`${this.describe()} did not take focus, so apart did not type into it`);
       await this.page.insertText(text);
     }, options.timeout);
   }
@@ -1453,6 +1487,7 @@ export class Locator {
       let mimeType: string | undefined;
       if (typeof item === "string") {
         const resolved = this.page.resolveArtifact(item);
+        if (total + (await fs.stat(resolved)).size > MAX_UPLOAD_BYTES) throw new Error(`Files for one upload must total ${MAX_UPLOAD_BYTES / 1024 / 1024} MB or less`);
         bytes = await fs.readFile(resolved);
         name = path.basename(resolved);
       } else {
@@ -1549,9 +1584,13 @@ export class Locator {
       if (!box) throw new Error(`${this.describe()} has no layout box`);
       const margin = options.margin ?? 8;
       const { margin: _margin, ...rest } = options;
+      const metrics = await this.page.send<{ cssVisualViewport?: { pageX: number; pageY: number }; visualViewport?: { pageX: number; pageY: number } }>("Page.getLayoutMetrics");
+      const scroll = metrics.cssVisualViewport ?? metrics.visualViewport ?? { pageX: 0, pageY: 0 };
+      const left = box.x + scroll.pageX - margin;
+      const top = box.y + scroll.pageY - margin;
       return this.page.screenshot({
         ...rest,
-        clip: { x: Math.max(0, box.x - margin), y: Math.max(0, box.y - margin), width: box.width + margin * 2, height: box.height + margin * 2 },
+        clip: { x: Math.max(0, left), y: Math.max(0, top), width: box.width + margin * 2 + Math.min(0, left), height: box.height + margin * 2 + Math.min(0, top) },
       });
     });
   }
