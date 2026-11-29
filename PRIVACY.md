@@ -40,7 +40,7 @@ Once a day, the apart daemon asks the public npm registry (`https://registry.npm
 
 ## Your cookies and signed-in sessions
 
-Tabs apart opens in your Chrome use your normal Chrome profile, so websites see you as signed in, exactly as if you had opened the page yourself. Headless runs use the separate profile above and start signed out. apart does not read, copy or export your cookies or passwords. Scripts can read what is shown on the pages they open, and that content goes only to the script running on your computer.
+Tabs apart opens in your Chrome use your normal Chrome profile, so websites see you as signed in, exactly as if you had opened the page yourself. Headless runs use the separate profile above and start signed out. apart does not read, copy or export your cookies or passwords on its own. Scripts can read what is shown on the pages they open, and a script that watches a tab's network traffic can see the headers of those requests, including `Cookie`, `Set-Cookie` and `Authorization`. All of it goes only to the script running on your computer.
 
 ## Sharing and selling
 

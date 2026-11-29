@@ -66,6 +66,9 @@ export async function runDaemon(options: { port: number; version: string; checkU
   }
   await fs.rm(SOCKET_PATH, { force: true });
 
+  process.on("unhandledRejection", (reason) => log(`unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`));
+  process.on("uncaughtException", (error) => log(`uncaught exception: ${error.stack ?? error.message}`));
+
   const bridge = new ExtensionBridge(options.port, allowedExtensionOrigins(), { version: options.version, pid: process.pid, port: options.port });
   const history = new RunHistory(HISTORY_PATH);
   let config = await readConfig();
@@ -155,7 +158,8 @@ export async function runDaemon(options: { port: number; version: string; checkU
     overlay: config.overlay,
   });
 
-  const handleRun = async (socket: net.Socket, request: Extract<CliRequest, { type: "run" }>, browser: string): Promise<void> => {
+  const handleRun = async (socket: net.Socket, request: Extract<CliRequest, { type: "run" }>, browser: string, signal: AbortSignal): Promise<void> => {
+    if (signal.aborted) return;
     const runDir = path.join(RUNS_DIR, `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}`);
     await fs.mkdir(runDir, { recursive: true });
     config = await readConfig();
@@ -197,6 +201,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
         overlay: config.overlay,
         agent: cleanAgent(request.agent),
         agentPid: cleanAgent(request.agent) ? cleanPid(request.agentPid) : undefined,
+        signal,
         emit: (text) => write(socket, { type: "out", text }),
       });
       write(socket, { type: "done", ok: result.ok, error: result.error, elapsedMs: result.elapsedMs, runDir });
@@ -225,6 +230,8 @@ export async function runDaemon(options: { port: number; version: string; checkU
   };
 
   const server = net.createServer((socket) => {
+    const gone = new AbortController();
+    socket.on("close", () => gone.abort());
     let buffer = "";
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
@@ -239,6 +246,10 @@ export async function runDaemon(options: { port: number; version: string; checkU
         try {
           request = JSON.parse(line) as CliRequest;
         } catch {
+          socket.destroy();
+          return;
+        }
+        if (!request || typeof request !== "object") {
           socket.destroy();
           return;
         }
@@ -258,7 +269,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
           admission = admission.then(async () => {
             const browser = isBrowser(request.browser) ? request.browser : (await readConfig()).defaultBrowser;
             const next = (queues.get(browser) ?? Promise.resolve())
-              .then(() => handleRun(socket, request, browser))
+              .then(() => handleRun(socket, request, browser, gone.signal))
               .catch((error) => {
                 write(socket, { type: "done", ok: false, error: error instanceof Error ? error.message : String(error), elapsedMs: 0, runDir: "" });
               });

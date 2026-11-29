@@ -8,6 +8,7 @@ import type { CompletedDownload } from "../shared/protocol";
 import { diffTrees } from "./diff";
 import { keyDescriptor } from "./keys";
 import { RunControl } from "./control";
+import { CONSOLE_EVENTS, NETWORK_ENABLE_PARAMS, NETWORK_EVENTS, requestMatcher, Watcher, type ConsoleMessage, type Request as NetworkRequest, type Response as NetworkResponse, type WatchEvent } from "./watch";
 
 export type Ownership = "owned" | "borrowed";
 export interface SnapshotOptions { interactive?: boolean; maxTextLength?: number; maxEntries?: number }
@@ -37,7 +38,7 @@ type RemoteObject = { type: string; subtype?: string; objectId?: string; value?:
 type EvalResult = { result: RemoteObject; exceptionDetails?: { text: string; exception?: RemoteObject } };
 type CdpParams = Record<string, unknown>;
 type WaitState = "attached" | "detached" | "visible" | "hidden";
-type PageEvent = "dialog" | "download";
+type PageEvent = "dialog" | "download" | WatchEvent;
 type Listener = (value: any) => unknown;
 type DownloadMode = "direct" | "relay" | null;
 export interface FrameContext { frameId: string; sessionId?: string }
@@ -53,7 +54,7 @@ const PAPER_SIZES: Record<string, [number, number]> = {
   a0: [33.1, 46.8], a1: [23.4, 33.1], a2: [16.54, 23.4], a3: [11.7, 16.54], a4: [8.27, 11.7], a5: [5.83, 8.27], a6: [4.13, 5.83],
 };
 const UNFILLABLE_INPUTS = ["checkbox", "radio", "file", "button", "submit", "reset", "image"];
-const PAGE_EVENTS: PageEvent[] = ["dialog", "download"];
+const PAGE_EVENTS: PageEvent[] = ["dialog", "download", ...CONSOLE_EVENTS, ...NETWORK_EVENTS];
 const HIT_TEST = `function(px, py) {
   const rect = this.getBoundingClientRect();
   const x = px == null ? rect.left + rect.width / 2 : rect.left + px;
@@ -69,6 +70,12 @@ const HIT_TEST = `function(px, py) {
   for (let node = hit; node; node = node.parentNode || node.host) if (node === this) return "";
   return "<" + __apart.describe(hit) + ">";
 }`;
+const HAS_FOCUS = `function() {
+  let active = this.ownerDocument.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
+  return active === this || (active !== null && this.contains(active));
+}`;
+const STALE_RETRIES = 2;
 const MAX_FRAMES_PER_SNAPSHOT = 20;
 const MAX_FRAME_DEPTH = 4;
 const CHILD_FRAME_MAX_ENTRIES = 500;
@@ -142,6 +149,11 @@ export function isRegExp(value: unknown): value is RegExp {
 function globToRegExp(glob: string): RegExp {
   const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`^${escaped}$`);
+}
+
+function isStaleError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return isContextError(error) || /Could not find object|Cannot find object|No node with given id|Could not find node|Node is detached|Cannot find context/i.test(message);
 }
 
 function isContextError(error: unknown): boolean {
@@ -276,6 +288,8 @@ export class Page {
   private overlaySyncing = false;
   private overlayOff: (() => void) | null = null;
   private cursorAt: { x: number; y: number } | null = null;
+  private lastMouse = { x: 0, y: 0 };
+  private downloadSaves: Promise<unknown> = Promise.resolve();
   private actionDepth = 0;
   private heldInputs = new Set<string>();
   private closing = false;
@@ -287,7 +301,10 @@ export class Page {
   private downloadStaging: string | null = null;
   private downloads = new Map<string, { settle: (source: string | Error) => void }>();
   private lastTree: string | null = null;
-  private loadWaiters = new Set<() => void>();
+  private readonly watch: Watcher;
+  private watchReady: Promise<void> = Promise.resolve();
+  private consoleReaders = 0;
+  private loadWaiters = new Map<() => void, (error: Error) => void>();
   private detached = false;
   private readonly unsubscribe: () => void;
 
@@ -304,6 +321,7 @@ export class Page {
   ) {
     this.targetId = String(tabId);
     this.currentUrl = initialUrl;
+    this.watch = new Watcher((method, params, sessionId) => this.send(method, params, sessionId), (event, value) => void this.emitEvent(event, value), log);
     this.unsubscribe = bridge.onTab(tabId, (event) => this.onEvent(event));
     this.keyboard = { press: (key) => this.pressKey(key), type: (text) => this.insertText(text) };
     this.mouse = {
@@ -311,7 +329,7 @@ export class Page {
       move: (x, y) => this.mouseMove(x, y),
       wheel: async (deltaX, deltaY) => {
         await this.inputGate();
-        await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 0, y: 0, deltaX, deltaY });
+        await this.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: this.lastMouse.x, y: this.lastMouse.y, deltaX, deltaY });
       },
     };
   }
@@ -330,6 +348,7 @@ export class Page {
 
   on(event: PageEvent, listener: Listener): this {
     this.listenersFor(event).add(listener);
+    this.syncWatch();
     return this;
   }
 
@@ -343,6 +362,7 @@ export class Page {
 
   off(event: PageEvent, listener: Listener): this {
     this.listenersFor(event).delete(listener);
+    this.syncWatch();
     return this;
   }
 
@@ -350,7 +370,7 @@ export class Page {
     const opts = typeof options === "number" ? { timeout: options } : typeof options === "function" ? { predicate: options } : options;
     const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
     this.listenersFor(event);
-    return new Promise((resolve, reject) => {
+    const waiting = new Promise((resolve, reject) => {
       const cancel = this.control.timer(timeout, () => {
         this.off(event, listener);
         reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for a ${event}`));
@@ -364,10 +384,30 @@ export class Page {
       (listener as Listener & { passive?: boolean }).passive = true;
       this.on(event, listener);
     });
+    waiting.catch(() => undefined);
+    return waiting;
   }
 
   waitForDownload(options: { timeout?: number } = {}): Promise<Download> {
     return this.waitForEvent("download", options);
+  }
+
+  waitForRequest(match: string | RegExp | ((request: NetworkRequest) => unknown), options: { timeout?: number } = {}): Promise<NetworkRequest> {
+    return this.waitForEvent("request", { timeout: options.timeout, predicate: requestMatcher(match) });
+  }
+
+  waitForResponse(match: string | RegExp | ((response: NetworkResponse) => unknown), options: { timeout?: number } = {}): Promise<NetworkResponse> {
+    return this.waitForEvent("response", { timeout: options.timeout, predicate: requestMatcher(match) });
+  }
+
+  async consoleMessages(): Promise<ConsoleMessage[]> {
+    await this.readConsole();
+    return this.watch.consoleMessages();
+  }
+
+  async pageErrors(): Promise<Error[]> {
+    await this.readConsole();
+    return this.watch.pageErrors();
   }
 
   async frames(): Promise<{ ref: string; name: string; url: string }[]> {
@@ -392,6 +432,7 @@ export class Page {
   async send<T = Record<string, any>>(method: string, params: CdpParams = {}, sessionId?: string): Promise<T> {
     if (this.detached) throw new Error(`Tab ${this.targetId} is closed`);
     if (method === "Input.dispatchMouseEvent" || method === "Input.dispatchKeyEvent") this.trackHeld(method, params, sessionId);
+    if (method === "Input.dispatchMouseEvent" && !sessionId && params.type !== "mouseWheel") this.lastMouse = { x: Number(params.x) || 0, y: Number(params.y) || 0 };
     if (method === "Input.dispatchMouseEvent" && this.overlayTimer) {
       if (params.type === "mousePressed") await this.showPointer(params, sessionId, true);
       else if (params.type === "mouseMoved") void this.showPointer(params, sessionId, false);
@@ -486,9 +527,35 @@ export class Page {
   }
 
   private async applyOffline(sessionId: string | undefined): Promise<void> {
-    if (this.offline) await this.send("Network.enable", {}, sessionId);
+    if (this.offline) await this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId);
     await this.send("Network.emulateNetworkConditions", { offline: this.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, sessionId);
-    if (!this.offline) await this.send("Network.disable", {}, sessionId);
+    if (!this.offline && !this.watch.networkOn) await this.send("Network.disable", {}, sessionId);
+  }
+
+  private watchSessions(): (string | undefined)[] {
+    return [undefined, ...this.childSessions.keys(), ...this.workerSessions];
+  }
+
+  private syncWatch(): void {
+    if (this.detached || this.closing) return;
+    const count = (events: WatchEvent[]) => events.reduce((total, event) => total + (this.listeners.get(event)?.size ?? 0), 0);
+    const steps: Promise<void>[] = [];
+    const wantConsole = count(CONSOLE_EVENTS) > 0 || this.consoleReaders > 0;
+    if (wantConsole !== this.watch.consoleOn) steps.push(this.watch.setConsole(wantConsole, this.watchSessions()));
+    if (count(NETWORK_EVENTS) > 0 && !this.watch.networkOn) steps.push(this.watch.startNetwork(this.watchSessions()));
+    const logged = (step: Promise<void>) => step.catch((error) => this.log(`[watching the console or network failed: ${error instanceof Error ? error.message : String(error)}]`));
+    if (steps.length) this.watchReady = Promise.all([this.watchReady, ...steps.map(logged)]).then(() => undefined);
+  }
+
+  private async readConsole(): Promise<void> {
+    this.consoleReaders += 1;
+    this.syncWatch();
+    try {
+      await this.watchReady;
+    } finally {
+      this.consoleReaders -= 1;
+      this.syncWatch();
+    }
   }
 
   async bringToFront(): Promise<void> {
@@ -521,7 +588,12 @@ export class Page {
     const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
     const deadline = this.control.now() + timeout;
     for (;;) {
-      const value = arg === undefined ? await this.evaluate(fn) : await this.evaluate(fn, arg);
+      let value: unknown;
+      try {
+        value = arg === undefined ? await this.evaluate(fn) : await this.evaluate(fn, arg);
+      } catch (error) {
+        if (!isContextError(error) || this.control.now() > deadline) throw error;
+      }
       if (value) return value;
       if (this.control.now() > deadline) throw new TimeoutError(`Timeout ${timeout}ms exceeded waiting for function`);
       await sleep(options.polling ?? 100);
@@ -678,7 +750,7 @@ export class Page {
     } else await this.stopOverlay(false);
     this.detached = true;
     this.unsubscribe();
-    this.failLoadWaiters();
+    this.abandonLoadWaiters(`Tab ${this.targetId} closed before the page loaded`);
     this.failDownloads(new Error("The tab closed before the download finished"));
     if (this.ownership === "owned") await this.bridge.request("tabs.close", { tabId: this.tabId }).catch(() => undefined);
     else await this.bridge.request("debugger.detach", { tabId: this.tabId }).catch(() => undefined);
@@ -691,7 +763,7 @@ export class Page {
     await this.stopOverlay(true);
     this.detached = true;
     this.unsubscribe();
-    this.failLoadWaiters();
+    this.abandonLoadWaiters(`Tab ${this.targetId} was released before the page loaded`);
     this.failDownloads(new Error("The script ended before the download finished"));
     await this.bridge.request("tabs.release", { tabId: this.tabId, ...(agent ? { agent } : {}), ...(agent && agentPid ? { agentPid } : {}) }).catch(() => undefined);
   }
@@ -979,13 +1051,17 @@ export class Page {
     } else if (this.downloadMode === null) {
       settle(new Error("Downloads are not available here. Reload the apart extension in chrome://extensions, then run apart daemon restart."));
     }
-    const saved = source.then(async (from) => {
-      const dir = path.join(this.runDir, "downloads");
-      await fs.mkdir(dir, { recursive: true });
-      const destination = await uniquePath(dir, suggestedFilename);
-      if (this.downloadMode === "direct") await moveFile(from, destination);
-      else await fs.copyFile(from, destination);
-      return destination;
+    const saved = source.then((from) => {
+      const placed = this.downloadSaves.then(async () => {
+        const dir = path.join(this.runDir, "downloads");
+        await fs.mkdir(dir, { recursive: true });
+        const destination = await uniquePath(dir, suggestedFilename);
+        if (this.downloadMode === "direct") await moveFile(from, destination);
+        else await fs.copyFile(from, destination);
+        return destination;
+      });
+      this.downloadSaves = placed.catch(() => undefined);
+      return placed;
     }).finally(() => this.downloads.delete(guid));
     void this.emitEvent("download", new Download({ url, suggestedFilename }, saved, this.runDir));
   }
@@ -1148,14 +1224,23 @@ export class Page {
         this.loadWaiters.delete(settle);
         reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${what}`));
       });
-      this.loadWaiters.add(settle);
+      this.loadWaiters.set(settle, (error) => {
+        cancelTimer();
+        this.loadWaiters.delete(settle);
+        reject(error);
+      });
     });
     promise.catch(() => undefined);
     return { promise, cancel: settle };
   }
 
   private failLoadWaiters(): void {
-    for (const waiter of this.loadWaiters) waiter();
+    for (const waiter of Array.from(this.loadWaiters.keys())) waiter();
+    this.loadWaiters.clear();
+  }
+
+  private abandonLoadWaiters(reason: string): void {
+    for (const reject of Array.from(this.loadWaiters.values())) reject(new Error(reason));
     this.loadWaiters.clear();
   }
 
@@ -1166,23 +1251,33 @@ export class Page {
     if (type === "worker") {
       this.workerSessions.add(sessionId);
       if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
+      this.watch.attachSession(sessionId);
       return;
     }
     if (type !== "iframe") return;
     this.childSessions.set(sessionId, String(params.targetInfo.targetId));
+    this.frameMap.delete(String(params.targetInfo.targetId));
+    this.worlds.delete(String(params.targetInfo.targetId));
     void this.send("Page.enable", {}, sessionId).catch(() => undefined);
     void this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => undefined);
     if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
+    this.watch.attachSession(sessionId);
   }
 
   private onChildDetached(sessionId: string): void {
     this.childSessions.delete(sessionId);
     this.workerSessions.delete(sessionId);
-    for (const frame of this.frameMap.values()) if (frame.sessionId === sessionId) this.worlds.delete(frame.id);
+    this.watch.detachSession(sessionId);
+    for (const frame of Array.from(this.frameMap.values())) {
+      if (frame.sessionId !== sessionId) continue;
+      this.worlds.delete(frame.id);
+      this.frameMap.delete(frame.id);
+    }
   }
 
   private onEvent(event: TabEvent): void {
     const params = (event.params ?? {}) as Record<string, any>;
+    if (this.watch.handle(event.method, params, event.sessionId)) return;
     if (event.sessionId) {
       switch (event.method) {
         case "Target.attachedToTarget":
@@ -1216,6 +1311,7 @@ export class Page {
           this.currentUrl = params.frame.url;
           this.mainFrameId = params.frame.id;
           this.worlds.clear();
+          this.watch.navigated();
           this.onVisit(params.frame.url);
         } else {
           this.worlds.delete(params.frame.id);
@@ -1251,7 +1347,7 @@ export class Page {
         void this.stopOverlay(false);
         if (this.control.pausedBy(this) && this.control.resume()) this.log("[resumed: the paused tab closed]");
         this.unsubscribe();
-        this.failLoadWaiters();
+        this.abandonLoadWaiters(`Tab ${this.targetId} closed before the page loaded`);
         this.failDownloads(new Error("The tab closed before the download finished"));
         break;
     }
@@ -1313,9 +1409,16 @@ export class Locator {
     }
     const deadline = this.page.control.now() + timeout;
     for (let attempt = 0; ; attempt++) {
-      const handle = await this.query().catch(() => null);
+      let handle: Handle | null;
+      try {
+        handle = await this.query();
+      } catch (error) {
+        if (this.page.isClosed() || this.page.control.now() > deadline) throw error;
+        await sleep(POLL_INTERVALS_MS[Math.min(attempt, POLL_INTERVALS_MS.length - 1)]);
+        continue;
+      }
       if (!handle) return;
-      const visible = state === "hidden" ? await this.call(handle, "function(){ return __apart.visible(this) }") : true;
+      const visible = state === "hidden" ? await this.call(handle, "function(){ return __apart.visible(this) }").catch(() => false) : true;
       await this.releaseHandle(handle);
       if (state === "hidden" && !visible) return;
       if (this.page.control.now() > deadline) throw new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`);
@@ -1337,7 +1440,7 @@ export class Locator {
         await sleep(POLL_INTERVALS_MS[Math.min(attempt, POLL_INTERVALS_MS.length - 1)]);
         point = await this.clickPoint(handle, options.position, true);
       }
-      const modifiers = (options.modifiers ?? []).reduce((bits, name) => bits | keyDescriptor(`${name}+a`).modifiers & ~8, 0);
+      const modifiers = (options.modifiers ?? []).reduce((bits, name) => bits | keyDescriptor(`${name}+a`).modifiers, 0);
       if (await this.page.gate()) throw new PausedMidAction();
       await this.page.mouseClick(point.x, point.y, { button: options.button, clickCount: options.clickCount, modifiers }, handle.ctx?.sessionId);
     }, options.timeout);
@@ -1370,6 +1473,7 @@ export class Locator {
         if (tag === "input" || tag === "textarea") {
           const type = (this.type || "text").toLowerCase();
           if (unfillable.includes(type)) return "unfillable";
+          if (this.disabled || this.readOnly) return "locked";
           if (viaSetter.includes(type)) {
             const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(this), "value")?.set;
             if (setter) setter.call(this, value); else this.value = value;
@@ -1393,6 +1497,8 @@ export class Locator {
         return "unfillable";
       }`, [value, UNFILLABLE_INPUTS, SETTER_INPUTS])) as string;
       if (mode === "unfillable") throw new Error(`${this.describe()} is not an input, textarea or contenteditable element`);
+      if (mode === "locked") throw new Error(`${this.describe()} is disabled or read-only, so it cannot be filled`);
+      if (mode === "text" && !(await this.call(handle, HAS_FOCUS))) throw new Error(`${this.describe()} did not take focus, so apart did not type into it`);
       if (mode !== "text") return;
       if (value === "") await this.page.pressKey("Delete");
       else await this.page.insertText(value);
@@ -1406,6 +1512,7 @@ export class Locator {
   async type(text: string, options: { timeout?: number } = {}): Promise<void> {
     await this.withElement(async (handle) => {
       await this.call(handle, "function(){ this.focus(); }");
+      if (!(await this.call(handle, HAS_FOCUS))) throw new Error(`${this.describe()} did not take focus, so apart did not type into it`);
       await this.page.insertText(text);
     }, options.timeout);
   }
@@ -1453,6 +1560,7 @@ export class Locator {
       let mimeType: string | undefined;
       if (typeof item === "string") {
         const resolved = this.page.resolveArtifact(item);
+        if (total + (await fs.stat(resolved)).size > MAX_UPLOAD_BYTES) throw new Error(`Files for one upload must total ${MAX_UPLOAD_BYTES / 1024 / 1024} MB or less`);
         bytes = await fs.readFile(resolved);
         name = path.basename(resolved);
       } else {
@@ -1549,9 +1657,13 @@ export class Locator {
       if (!box) throw new Error(`${this.describe()} has no layout box`);
       const margin = options.margin ?? 8;
       const { margin: _margin, ...rest } = options;
+      const metrics = await this.page.send<{ cssVisualViewport?: { pageX: number; pageY: number }; visualViewport?: { pageX: number; pageY: number } }>("Page.getLayoutMetrics");
+      const scroll = metrics.cssVisualViewport ?? metrics.visualViewport ?? { pageX: 0, pageY: 0 };
+      const left = box.x + scroll.pageX - margin;
+      const top = box.y + scroll.pageY - margin;
       return this.page.screenshot({
         ...rest,
-        clip: { x: Math.max(0, box.x - margin), y: Math.max(0, box.y - margin), width: box.width + margin * 2, height: box.height + margin * 2 },
+        clip: { x: Math.max(0, left), y: Math.max(0, top), width: box.width + margin * 2 + Math.min(0, left), height: box.height + margin * 2 + Math.min(0, top) },
       });
     });
   }
@@ -1587,7 +1699,7 @@ export class Locator {
   }
 
   private async withElement<T>(action: (handle: Handle) => Promise<T>, timeout = LOCATOR_TIMEOUT_MS, visible = true): Promise<T> {
-    for (;;) {
+    for (let stale = 0; ; ) {
       await this.page.gate();
       const handle = await this.resolve({ timeout, visible });
       try {
@@ -1595,6 +1707,10 @@ export class Locator {
         return await this.page.inAction(() => action(handle));
       } catch (error) {
         if (error instanceof PausedMidAction) continue;
+        if (stale < STALE_RETRIES && isStaleError(error)) {
+          stale += 1;
+          continue;
+        }
         throw error;
       } finally {
         await this.releaseHandle(handle);

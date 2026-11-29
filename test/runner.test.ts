@@ -13,10 +13,10 @@ const offlineBridge = {
   onTab: () => () => undefined,
 } as unknown as ExtensionBridge;
 
-async function run(code: string, timeoutMs = 5000) {
+async function run(code: string, timeoutMs = 5000, signal?: AbortSignal) {
   const out: string[] = [];
   const runDir = mkdtempSync(path.join(os.tmpdir(), "apart-run-"));
-  const result = await runScript({ code, runDir, timeoutMs, bridge: offlineBridge, emit: (text) => out.push(text) });
+  const result = await runScript({ code, runDir, timeoutMs, bridge: offlineBridge, signal, emit: (text) => out.push(text) });
   return { ...result, out, runDir };
 }
 
@@ -69,6 +69,27 @@ describe("runScript", () => {
     const result = await run('await openTab("https://example.com");');
     expect(result.ok).toBe(false);
     expect(result.error).toMatch(/No browser is connected/);
+  });
+
+  it("prints errors from async timer callbacks", async () => {
+    const result = await run('setTimeout(async () => { throw new Error("late"); }, 0); await sleep(50);');
+    expect(result.ok).toBe(true);
+    expect(result.out).toEqual(["Error: late"]);
+  });
+
+  it("stops a script stuck in a synchronous loop", async () => {
+    const result = await run("while (true) {}", 300);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/timed out/);
+  });
+
+  it("stops a run when the command that started it goes away", async () => {
+    const gone = new AbortController();
+    setTimeout(() => gone.abort(), 100);
+    const result = await run("await sleep(5000);", 5000, gone.signal);
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/went away/);
+    expect(result.elapsedMs).toBeLessThan(2000);
   });
 
   it("does not expose node globals", async () => {

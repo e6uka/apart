@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { APART_HOME } from "./paths";
@@ -36,11 +37,19 @@ export async function readConfig(file = CONFIG_PATH): Promise<ApartConfig & { sa
   }
 }
 
-export async function writeConfig(changes: Partial<ApartConfig>, file = CONFIG_PATH): Promise<ApartConfig> {
+let configWrites: Promise<unknown> = Promise.resolve();
+
+export function writeConfig(changes: Partial<ApartConfig>, file = CONFIG_PATH): Promise<ApartConfig> {
+  const next = configWrites.then(() => saveConfig(changes, file));
+  configWrites = next.catch(() => undefined);
+  return next;
+}
+
+async function saveConfig(changes: Partial<ApartConfig>, file: string): Promise<ApartConfig> {
   const { saved: _saved, ...current } = await readConfig(file);
   const config: ApartConfig = { ...current, ...changes };
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await fs.writeFile(temp, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
   await fs.rename(temp, file);
   return config;

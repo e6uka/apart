@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { APART_HOME } from "./paths";
@@ -46,7 +47,7 @@ export async function readUpdateCheck(file = UPDATE_CHECK_PATH): Promise<UpdateC
 
 export async function writeUpdateCheck(check: UpdateCheck, file = UPDATE_CHECK_PATH): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = `${file}.${process.pid}.tmp`;
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await fs.writeFile(temp, `${JSON.stringify(check)}\n`, { mode: 0o600 });
   await fs.rename(temp, file);
 }

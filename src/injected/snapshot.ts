@@ -45,6 +45,7 @@ function isVisible(el: Element): boolean {
   const style = getComputedStyle(el);
   if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
   if (style.opacity === "0" && !INTERACTIVE_ROLES.has(roleOf(el) ?? "")) return false;
+  if (style.display !== "contents" && el.tagName.toLowerCase() !== "option" && typeof el.checkVisibility === "function" && !el.checkVisibility()) return false;
   const rect = el.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) {
     return el.tagName.toLowerCase() === "option" || (el.childNodes.length > 0 && style.overflow !== "hidden");

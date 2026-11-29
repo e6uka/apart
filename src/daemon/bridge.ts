@@ -109,6 +109,12 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
     this.ws.close(code, reason);
   }
 
+  detachAll(): void {
+    for (const name of this.eventNames()) {
+      if (typeof name === "string" && name.startsWith("tab:")) this.emit(name, { method: "__detached", params: { reason: "disconnected" } });
+    }
+  }
+
   fail(error: Error): void {
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timer);
@@ -240,6 +246,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
       } catch {
         return;
       }
+      if (!message || typeof message !== "object") return;
       if (!ready) {
         if (!("type" in message) || message.type !== "hello" || message.version !== PROTOCOL_VERSION) {
           ws.close(4001, "bad hello");
@@ -256,6 +263,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
       void ready?.then((connection) => {
         if (!connection) return;
         connection.fail(new Error(`${browserLabel(connection.name)} disconnected`));
+        connection.detachAll();
         if (this.connections.get(connection.name) !== connection) return;
         this.connections.delete(connection.name);
         this.emit("disconnected", connection);

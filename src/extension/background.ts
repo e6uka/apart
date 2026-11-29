@@ -10,9 +10,41 @@ let storageQueue: Promise<unknown> = Promise.resolve();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
 const RETRY_DELAYS_MS = [1000, 2000, 3000, 5000, 8000, 13000, 20000];
-const attachedTabs = new Set<number>();
-const createdTabs = new Set<number>();
-const returnTo = new Map<number, number>();
+const TAB_STATE_KEY = "tabState";
+
+class SavedSet extends Set<number> {
+  add(value: number): this {
+    super.add(value);
+    saveTabState();
+    return this;
+  }
+  delete(value: number): boolean {
+    const removed = super.delete(value);
+    if (removed) saveTabState();
+    return removed;
+  }
+}
+
+class SavedMap extends Map<number, number> {
+  set(key: number, value: number): this {
+    super.set(key, value);
+    saveTabState();
+    return this;
+  }
+  delete(key: number): boolean {
+    const removed = super.delete(key);
+    if (removed) saveTabState();
+    return removed;
+  }
+}
+
+const attachedTabs = new SavedSet();
+const createdTabs = new SavedSet();
+const returnTo = new SavedMap();
+
+function saveTabState(): void {
+  void chrome.storage.session.set({ [TAB_STATE_KEY]: { attached: [...attachedTabs], created: [...createdTabs], returnTo: [...returnTo] } }).catch(() => undefined);
+}
 const RECENT_DOWNLOAD_MS = 120000;
 const recentDownloads: { at: number; urls: string[]; result: CompletedDownload | { error: string } }[] = [];
 const downloadWaiters = new Set<{ url: string; settle: (result: CompletedDownload | { error: string }) => void }>();
@@ -380,6 +412,8 @@ function scheduleRetry(): void {
   }, delay);
 }
 
+let replaced = false;
+
 function connect(): Promise<void> {
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return Promise.resolve();
   connecting ??= openSocket().finally(() => {
@@ -401,7 +435,18 @@ async function daemonAnswers(port: number): Promise<boolean> {
   }
 }
 
+const tabStateRestored = (async () => {
+  const stored = ((await chrome.storage.session.get(TAB_STATE_KEY).catch(() => ({}))) as Record<string, { attached?: number[]; created?: number[]; returnTo?: [number, number][] } | undefined>)[TAB_STATE_KEY];
+  if (!stored) return;
+  for (const tabId of stored.attached ?? []) attachedTabs.add(tabId);
+  for (const tabId of stored.created ?? []) createdTabs.add(tabId);
+  for (const [tabId, previous] of stored.returnTo ?? []) returnTo.set(tabId, previous);
+  await detachAll();
+  await closeCreatedTabs();
+})().catch(() => undefined);
+
 async function openSocket(): Promise<void> {
+  await tabStateRestored;
   const port = await getPort();
   if (!(await daemonAnswers(port))) {
     void chrome.storage.local.set({ current: null });
@@ -435,6 +480,7 @@ async function openSocket(): Promise<void> {
   ws.onclose = (event) => {
     if (socket !== ws) return;
     socket = null;
+    replaced = event.code === 1012;
     void detachAll();
     void closeCreatedTabs();
     const state = event.code === 1012 ? "replaced" : event.code === 4003 ? "rejected" : "disconnected";
@@ -446,12 +492,21 @@ async function openSocket(): Promise<void> {
 }
 
 function reconnect(): void {
+  replaced = false;
   if (socket) {
     const current = socket;
     socket = null;
     current.close(1000, "settings changed");
+    void detachAll();
+    void closeCreatedTabs();
+    void chrome.storage.local.set({ current: null });
   }
   void connect();
+}
+
+async function reconnectUnlessReplaced(): Promise<void> {
+  if (replaced || ((await chrome.storage.local.get("status")).status as { state?: string } | undefined)?.state === "replaced") return;
+  await connect();
 }
 
 async function ensureAlarm(): Promise<void> {
@@ -469,7 +524,7 @@ chrome.runtime.onStartup.addListener(() => {
   void connect();
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) void connect();
+  if (alarm.name === ALARM_NAME) void reconnectUnlessReplaced();
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
@@ -479,6 +534,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "apart:connect") {
+    replaced = false;
     void connect().then(() => sendResponse({ ok: true }), (error) => sendResponse({ ok: false, error: String(error) }));
     return true;
   }
