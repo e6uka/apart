@@ -16,6 +16,7 @@ export interface RunOptions {
   overlay?: boolean;
   agent?: string;
   agentPid?: number;
+  signal?: AbortSignal;
   emit: (text: string) => void;
 }
 
@@ -194,6 +195,7 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
   const abort = new AbortController();
   let written = 0;
   let truncatedNotice = false;
+  let displayCount = 0;
 
   const print = (...args: unknown[]) => {
     if (abort.signal.aborted) return;
@@ -211,11 +213,19 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
   emitLine = (text) => print(text);
 
   const trackedTimer = <F extends typeof setTimeout | typeof setInterval>(factory: F) =>
-    (handler: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    (handler: (...args: unknown[]) => unknown, ms?: number, ...args: unknown[]) => {
+      if (abort.signal.aborted) {
+        const parked = factory(() => undefined, 0);
+        clearTimeout(parked);
+        return parked;
+      }
       const timer = factory(() => {
         if (abort.signal.aborted) return;
         try {
-          handler(...args);
+          const result = handler(...args);
+          if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+            Promise.resolve(result).catch((error) => print(formatError(error)));
+          }
         } catch (error) {
           print(formatError(error));
         }
@@ -232,7 +242,7 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
     } else {
       bytes = Buffer.from(input);
     }
-    const name = `display-${Date.now()}.${imageExtension(bytes)}`;
+    const name = `display-${Date.now()}-${++displayCount}.${imageExtension(bytes)}`;
     const target = resolveInside(options.runDir, name);
     await confinedFs.writeFile(name, bytes);
     print(`[image saved: ${target}]`);
@@ -270,6 +280,7 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
     clearTimeout: (timer: NodeJS.Timeout) => { timers.delete(timer); clearTimeout(timer); },
     clearInterval: (timer: NodeJS.Timeout) => { timers.delete(timer); clearInterval(timer); },
     sleep: (ms: number) => new Promise<void>((resolve) => {
+      if (abort.signal.aborted) return;
       const timer = setTimeout(resolve, ms);
       timers.add(timer);
       abort.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
@@ -299,8 +310,14 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
         abort.abort();
         reject(expired);
       });
+      const stopped = () => {
+        abort.abort();
+        reject(new Error("The script was stopped because the apart command that started it went away"));
+      };
+      if (options.signal?.aborted) stopped();
+      else options.signal?.addEventListener("abort", stopped, { once: true });
     });
-    await Promise.race([script.runInContext(context) as Promise<unknown>, timeout]);
+    await Promise.race([script.runInContext(context, { timeout: options.timeoutMs }) as Promise<unknown>, timeout]);
   } catch (caught) {
     error = formatError(caught);
   } finally {
