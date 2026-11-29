@@ -31,6 +31,12 @@ const NAMED_KEYS: Record<string, Omit<KeyDescriptor, "modifiers">> = {
   f3: { key: "F3", code: "F3", keyCode: 114 },
   f4: { key: "F4", code: "F4", keyCode: 115 },
   f5: { key: "F5", code: "F5", keyCode: 116 },
+  f6: { key: "F6", code: "F6", keyCode: 117 },
+  f7: { key: "F7", code: "F7", keyCode: 118 },
+  f8: { key: "F8", code: "F8", keyCode: 119 },
+  f9: { key: "F9", code: "F9", keyCode: 120 },
+  f10: { key: "F10", code: "F10", keyCode: 121 },
+  f11: { key: "F11", code: "F11", keyCode: 122 },
   f12: { key: "F12", code: "F12", keyCode: 123 },
 };
 
@@ -46,9 +52,12 @@ const PUNCTUATION_CODES: Record<string, { code: string; keyCode: number }> = {
   "/": { code: "Slash", keyCode: 191 }, "`": { code: "Backquote", keyCode: 192 },
 };
 
+const UNSHIFTED: Record<string, string> = Object.fromEntries(Object.entries(SHIFTED).map(([shifted, base]) => [base, shifted]));
+
 export function keyDescriptor(spec: string): KeyDescriptor {
-  const parts = spec.split("+");
-  const last = parts.pop() ?? "";
+  const keyStart = spec.endsWith("+") ? spec.length - 1 : spec.lastIndexOf("+") + 1;
+  const last = spec.slice(keyStart);
+  const parts = keyStart > 0 ? spec.slice(0, keyStart - 1).split("+") : [];
   let modifiers = 0;
   for (const part of parts) {
     const bit = MODIFIER_BITS[part.toLowerCase()];
@@ -75,6 +84,6 @@ export function keyDescriptor(spec: string): KeyDescriptor {
     keyCode = punct?.keyCode ?? 0;
   }
   const shifted = (modifiers & 8) !== 0;
-  const key = /[a-z]/i.test(last) ? (shifted ? last.toUpperCase() : last) : last;
+  const key = /[a-z]/i.test(last) ? (shifted ? last.toUpperCase() : last) : shifted ? UNSHIFTED[last] ?? last : last;
   return { key, code, keyCode, text: modifiers & ~8 ? undefined : key, modifiers };
 }
