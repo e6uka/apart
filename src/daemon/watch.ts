@@ -596,7 +596,7 @@ export class Watcher {
 
   private onRequestExtra(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
-    const request = this.chain(key).find((hop) => !hop._hasExtra());
+    const request = this.chain(key).find((hop) => !hop._hasExtra() && (hop._response()?._expectsExtra() ?? true));
     if (request) request._setExtra(params.headers ?? {});
     else this.queue(this.pendingRequestExtra, key, params.headers ?? {});
   }
@@ -613,7 +613,7 @@ export class Watcher {
 
   private onResponseExtra(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
-    const response = this.chain(key).map((hop) => hop._response()).find((hop) => hop && !hop._hasExtra());
+    const response = this.chain(key).map((hop) => hop._response()).find((hop) => hop && hop._expectsExtra() && !hop._hasExtra());
     if (response) response._setExtra(params);
     else this.queue(this.pendingResponseExtra, key, params);
   }

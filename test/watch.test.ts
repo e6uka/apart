@@ -132,10 +132,11 @@ describe.skipIf(!enabled)("console and network watching", () => {
         console.error("live error", { flat: true, n: 2 });
         console.info("count %d", 7);
         setTimeout(() => { throw new TypeError("kaboom"); });
+        Promise.reject(new RangeError("nope"));
       });
       await pg.waitForTimeout(300);
       console.log("LIVE=" + JSON.stringify(live));
-      console.log("ERRORS=" + JSON.stringify(errors));
+      console.log("ERRORS=" + JSON.stringify(errors.sort()));
       console.log("BUFFERED_ERRORS=" + (await pg.pageErrors()).length);
       const waited = pg.waitForEvent("console", { predicate: (m) => m.text() === "awaited" });
       await pg.evaluate(() => console.log("awaited"));
@@ -152,8 +153,8 @@ describe.skipIf(!enabled)("console and network watching", () => {
     expect(text).toContain('ARGS=["loaded",42,{"a":1,"b":[1,2]}]');
     expect(text).toContain(`LOCATION=${base}/console`);
     expect(text).toContain('LIVE=["error:live error {\\"flat\\":true,\\"n\\":2}","info:count 7"]');
-    expect(text).toContain('ERRORS=["TypeError:kaboom"]');
-    expect(text).toContain("BUFFERED_ERRORS=1");
+    expect(text).toContain('ERRORS=["RangeError:nope","TypeError:kaboom"]');
+    expect(text).toContain("BUFFERED_ERRORS=2");
     expect(text).toContain("WAITED=awaited");
     expect(text).toContain("TOTAL=6");
   }, 90000);

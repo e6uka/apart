@@ -95,4 +95,19 @@ describe("console and network domains", () => {
     await flush();
     expect(texts).toEqual(["page"]);
   });
+
+  it("gives wire headers to the hop that has them when an internal redirect has none", async () => {
+    const { page, fire } = await attach();
+    const responses: { url(): string; allHeaders(): Promise<Record<string, string>> }[] = [];
+    page.on("response", (response) => responses.push(response));
+    await flush();
+    const request = (url: string) => ({ url, method: "GET", headers: { Accept: "*/*" } });
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "r1", request: request("http://site.test/"), type: "Document" } });
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "r1", request: request("https://site.test/"), type: "Document", redirectHasExtraInfo: false, redirectResponse: { url: "http://site.test/", status: 307, headers: { Location: "https://site.test/" } } } });
+    fire({ method: "Network.responseReceivedExtraInfo", params: { requestId: "r1", statusCode: 200, headers: { "set-cookie": "sid=1" } } });
+    fire({ method: "Network.responseReceived", params: { requestId: "r1", hasExtraInfo: true, response: { url: "https://site.test/", status: 200, headers: { "Content-Type": "text/html" } } } });
+    expect(responses.map((response) => response.url())).toEqual(["http://site.test/", "https://site.test/"]);
+    expect((await responses[1].allHeaders())["set-cookie"]).toBe("sid=1");
+    expect((await responses[0].allHeaders())["set-cookie"]).toBeUndefined();
+  });
 });
