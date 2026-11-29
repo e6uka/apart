@@ -134,6 +134,20 @@ function urlMatches(pattern: string | RegExp | ((url: string) => unknown), url: 
   return new RegExp(`^${escaped}$`).test(url);
 }
 
+function pathOf(headers: Record<string, unknown>): string | null {
+  const path = headers[":path"];
+  return typeof path === "string" ? path : null;
+}
+
+function requestPath(request: { url(): string }): string {
+  try {
+    const url = new URL(request.url());
+    return url.pathname + url.search;
+  } catch {
+    return request.url();
+  }
+}
+
 export function requestMatcher(match: string | RegExp | ((value: any) => unknown)): (value: { url(): string }) => unknown {
   if (typeof match === "function") return match;
   return (value) => urlMatches(match, value.url());
@@ -319,6 +333,7 @@ export class Response {
   }
   _hasExtra(): boolean { return this.extraHeaders !== null; }
   _expectsExtra(): boolean { return this.hasExtraInfo; }
+  _isRedirect(): boolean { return this.isRedirect; }
   _setExtra(extra: Params): void {
     this.extraHeaders = lowerKeys(extra.headers);
     if (typeof extra.statusCode === "number") this.extraStatus = extra.statusCode;
@@ -399,7 +414,8 @@ export class Watcher {
   private enriching: Promise<void>[] = [];
   private readonly messages: ConsoleMessage[] = [];
   private readonly errors: Error[] = [];
-  private readonly seen = new Set<string>();
+  private readonly counts = new Map<string, number>();
+  private replayCounts = new Map<string, number>();
   private readonly ownContexts = new Set<string>();
   private readonly inflight = new Map<string, Request>();
   private readonly recent = new Map<string, Request>();
@@ -412,6 +428,8 @@ export class Watcher {
   navigated(): void {
     this.messages.length = 0;
     this.errors.length = 0;
+    this.counts.clear();
+    this.replayCounts.clear();
   }
 
   consoleMessages(): ConsoleMessage[] { return [...this.messages]; }
@@ -426,6 +444,7 @@ export class Watcher {
       return;
     }
     this.liveSince = Date.now();
+    this.replayCounts = new Map();
     this.replaying += 1;
     try {
       await Promise.all(sessions.map((sessionId) => this.enableConsole(sessionId)));
@@ -542,10 +561,16 @@ export class Watcher {
   }
 
   private remember(message: ConsoleMessage | null, error: Error | null, key: string, timestamp: number): { added: boolean; live: boolean } {
-    if (this.seen.has(key)) return { added: false, live: false };
-    if (this.seen.size >= MAX_SEEN_KEYS) this.seen.delete(this.seen.values().next().value as string);
-    this.seen.add(key);
     const live = timestamp >= this.liveSince;
+    const known = this.counts.get(key) ?? 0;
+    if (!live) {
+      const occurrence = (this.replayCounts.get(key) ?? 0) + 1;
+      this.replayCounts.set(key, occurrence);
+      if (occurrence <= known) return { added: false, live: false };
+    }
+    this.counts.delete(key);
+    this.counts.set(key, known + 1);
+    if (this.counts.size > MAX_SEEN_KEYS) this.counts.delete(this.counts.keys().next().value as string);
     if (message) {
       this.messages.push(message);
       if (this.messages.length > MAX_BUFFERED) this.messages.shift();
@@ -610,7 +635,7 @@ export class Watcher {
       this.emit("requestfinished", previous);
     }
     const request = new Request(params, sessionId, previous && params.redirectResponse ? previous : null);
-    const extra = this.pendingRequestExtra.get(key)?.shift();
+    const extra = this.takeQueued(this.pendingRequestExtra, key, (headers) => pathOf(headers) === null || pathOf(headers) === requestPath(request));
     if (extra) request._setExtra(extra);
     this.inflight.set(key, request);
     this.emit("request", request);
@@ -624,9 +649,11 @@ export class Watcher {
 
   private onRequestExtra(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
-    const request = this.chain(key).find((hop) => !hop._hasExtra() && (hop._response()?._expectsExtra() ?? true));
-    if (request) request._setExtra(params.headers ?? {});
-    else this.queue(this.pendingRequestExtra, key, params.headers ?? {});
+    const headers: Record<string, unknown> = params.headers ?? {};
+    const wirePath = pathOf(headers);
+    const request = this.chain(key).find((hop) => !hop._hasExtra() && (hop._response()?._expectsExtra() ?? true) && (wirePath === null || wirePath === requestPath(hop)));
+    if (request) request._setExtra(headers);
+    else this.queue(this.pendingRequestExtra, key, headers);
   }
 
   private onResponse(params: Params, sessionId: string | undefined): void {
@@ -641,14 +668,28 @@ export class Watcher {
 
   private onResponseExtra(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
-    const response = this.chain(key).map((hop) => hop._response()).find((hop) => hop && hop._expectsExtra() && !hop._hasExtra());
+    const hops = this.chain(key);
+    const waiting = hops.map((hop) => hop._response()).filter((hop): hop is Response => Boolean(hop && hop._expectsExtra() && !hop._hasExtra()));
+    const status = typeof params.statusCode === "number" ? params.statusCode : null;
+    const matching = waiting.find((hop) => status === null || hop.status() === status);
+    const moreToCome = hops.length > 0 && !hops[hops.length - 1]._response();
+    const response = matching ?? (moreToCome ? undefined : waiting[0]);
     if (response) response._setExtra(params);
     else this.queue(this.pendingResponseExtra, key, params);
   }
 
   private takeResponseExtra(key: string, response: Response): void {
-    const extra = this.pendingResponseExtra.get(key)?.shift();
+    if (!response._expectsExtra()) return;
+    const extra = this.takeQueued(this.pendingResponseExtra, key, (queued) => typeof queued.statusCode !== "number" || queued.statusCode === response.status())
+      ?? (response._isRedirect() ? undefined : this.takeQueued(this.pendingResponseExtra, key, () => true));
     if (extra) response._setExtra(extra);
+  }
+
+  private takeQueued<T>(map: Map<string, T[]>, key: string, fits: (value: T) => boolean): T | undefined {
+    const list = map.get(key);
+    const index = list?.findIndex(fits) ?? -1;
+    if (!list || index < 0) return undefined;
+    return list.splice(index, 1)[0];
   }
 
   private onFinished(params: Params, sessionId: string | undefined): void {

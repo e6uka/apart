@@ -7,6 +7,7 @@ import { Page } from "../src/daemon/page";
 
 function fakeBackend() {
   const sent: string[] = [];
+  const replay: TabEvent[] = [];
   let listener: (event: TabEvent) => void = () => undefined;
   const backend: BrowserBackend = {
     connected: true,
@@ -15,6 +16,7 @@ function fakeBackend() {
       if (method === "debugger.send") {
         const command = String(params.method);
         if (/^(Network|Runtime|Log)\.(enable|disable)$/.test(command)) sent.push(`${command}${params.sessionId ? `@${String(params.sessionId)}` : ""}`);
+        if (command === "Runtime.enable") for (const event of replay) listener(event);
         if (command === "Page.getFrameTree") return { frameTree: { frame: { id: "main", url: "about:blank" } } } as T;
         return {} as T;
       }
@@ -27,7 +29,7 @@ function fakeBackend() {
       return () => undefined;
     },
   };
-  return { backend, sent, fire: (event: TabEvent) => listener(event) };
+  return { backend, sent, replay, fire: (event: TabEvent) => listener(event) };
 }
 
 async function attach() {
@@ -151,5 +153,42 @@ describe("console and network domains", () => {
     expect((await page.consoleMessages()).map((message) => message.text())).toEqual(["old page"]);
     fire({ method: "Page.frameNavigated", params: { frame: { id: "main", url: "https://site.test/next" } } });
     expect(await page.consoleMessages()).toEqual([]);
+  });
+
+  it("matches wire headers to hops by path and status when they arrive out of order", async () => {
+    const { page, fire } = await attach();
+    const requests: { url(): string; allHeaders(): Promise<Record<string, string>> }[] = [];
+    const responses: { status(): number; allHeaders(): Promise<Record<string, string>> }[] = [];
+    page.on("request", (request) => requests.push(request)).on("response", (response) => responses.push(response));
+    await flush();
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "r1", request: { url: "https://site.test/old?a=1", method: "GET", headers: {} }, type: "Document" } });
+    fire({ method: "Network.requestWillBeSentExtraInfo", params: { requestId: "r1", headers: { ":path": "/new", cookie: "hop=2" } } });
+    fire({ method: "Network.requestWillBeSentExtraInfo", params: { requestId: "r1", headers: { ":path": "/old?a=1", cookie: "hop=1" } } });
+    fire({ method: "Network.responseReceivedExtraInfo", params: { requestId: "r1", statusCode: 200, headers: { "set-cookie": "final" } } });
+    fire({ method: "Network.responseReceivedExtraInfo", params: { requestId: "r1", statusCode: 302, headers: { "set-cookie": "redirect" } } });
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "r1", request: { url: "https://site.test/new", method: "GET", headers: {} }, type: "Document", redirectHasExtraInfo: true, redirectResponse: { url: "https://site.test/old?a=1", status: 302, headers: {} } } });
+    fire({ method: "Network.responseReceived", params: { requestId: "r1", hasExtraInfo: true, response: { url: "https://site.test/new", status: 200, headers: {} } } });
+    expect((await requests[0].allHeaders()).cookie).toBe("hop=1");
+    expect((await requests[1].allHeaders()).cookie).toBe("hop=2");
+    expect(responses.map((response) => response.status())).toEqual([302, 200]);
+    expect((await responses[0].allHeaders())["set-cookie"]).toBe("redirect");
+    expect((await responses[1].allHeaders())["set-cookie"]).toBe("final");
+  });
+
+  it("keeps identical console messages logged in the same millisecond, without doubling them on replay", async () => {
+    const { page, replay, fire } = await attach();
+    const at = Date.now() - 1000;
+    const same = { method: "Runtime.consoleAPICalled", params: { type: "log", executionContextId: 1, timestamp: at, args: [{ type: "string", value: "tick" }] } };
+    replay.push(same, same);
+    expect((await page.consoleMessages()).map((message) => message.text())).toEqual(["tick", "tick"]);
+    expect((await page.consoleMessages()).map((message) => message.text())).toEqual(["tick", "tick"]);
+    const live: string[] = [];
+    page.on("console", (message) => live.push(message.text()));
+    await flush();
+    const now = Date.now() + 1000;
+    fire({ method: "Runtime.consoleAPICalled", params: { type: "log", executionContextId: 1, timestamp: now, args: [{ type: "string", value: "live" }] } });
+    fire({ method: "Runtime.consoleAPICalled", params: { type: "log", executionContextId: 1, timestamp: now, args: [{ type: "string", value: "live" }] } });
+    expect(live).toEqual(["live", "live"]);
+    expect((await page.consoleMessages()).length).toBe(4);
   });
 });
