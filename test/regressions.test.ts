@@ -23,6 +23,7 @@ function chromeForTesting(): string | null {
 const PAGES: Record<string, string> = {
   "/tall": `<!doctype html><body style="margin:0"><div style="height:1500px;background:rgb(0,0,255)"></div>
     <div id="red" style="width:120px;height:120px;background:rgb(255,0,0)"></div><div style="height:1500px;background:rgb(0,0,255)"></div>`,
+  "/second": `<!doctype html><title>second</title><p>second page</p>`,
   "/form": `<!doctype html><body style="margin:0">
     <button id="shift" onclick="this.textContent = 'shift=' + event.shiftKey">Shift me</button>
     <input id="first" value="keep me"><input id="locked" disabled><input id="ro" readonly value="ro">
@@ -137,6 +138,18 @@ describe.skipIf(!enabled)("regressions", () => {
     await closing;
     expect(browser.connected).toBe(true);
     browser.release();
+  }, 60000);
+
+  it("keeps waiting for a function while the page navigates", async () => {
+    const { result, text } = await run(`
+      const pg = await openTab(${JSON.stringify(`${base}/form`)});
+      const waiting = pg.waitForFunction(() => document.title === "second", undefined, { timeout: 10000, polling: 5 });
+      await pg.goto(${JSON.stringify(`${base}/second`)});
+      console.log("WAITED=" + (await waiting));
+      await closeTab(pg);
+    `);
+    expect(result.error).toBeUndefined();
+    expect(text).toContain("WAITED=true");
   }, 60000);
 
   it("fails a navigation that is still loading when the tab closes", async () => {

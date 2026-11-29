@@ -74,6 +74,7 @@ const HAS_FOCUS = `function() {
   while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
   return active === this || (active !== null && this.contains(active));
 }`;
+const STALE_RETRIES = 2;
 const MAX_FRAMES_PER_SNAPSHOT = 20;
 const MAX_FRAME_DEPTH = 4;
 const CHILD_FRAME_MAX_ENTRIES = 500;
@@ -147,6 +148,11 @@ export function isRegExp(value: unknown): value is RegExp {
 function globToRegExp(glob: string): RegExp {
   const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`^${escaped}$`);
+}
+
+function isStaleError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return isContextError(error) || /Could not find object|Cannot find object|No node with given id|Could not find node|Node is detached|Cannot find context/i.test(message);
 }
 
 function isContextError(error: unknown): boolean {
@@ -531,7 +537,12 @@ export class Page {
     const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
     const deadline = this.control.now() + timeout;
     for (;;) {
-      const value = arg === undefined ? await this.evaluate(fn) : await this.evaluate(fn, arg);
+      let value: unknown;
+      try {
+        value = arg === undefined ? await this.evaluate(fn) : await this.evaluate(fn, arg);
+      } catch (error) {
+        if (!isContextError(error) || this.control.now() > deadline) throw error;
+      }
       if (value) return value;
       if (this.control.now() > deadline) throw new TimeoutError(`Timeout ${timeout}ms exceeded waiting for function`);
       await sleep(options.polling ?? 100);
@@ -1193,6 +1204,8 @@ export class Page {
     }
     if (type !== "iframe") return;
     this.childSessions.set(sessionId, String(params.targetInfo.targetId));
+    this.frameMap.delete(String(params.targetInfo.targetId));
+    this.worlds.delete(String(params.targetInfo.targetId));
     void this.send("Page.enable", {}, sessionId).catch(() => undefined);
     void this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => undefined);
     if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
@@ -1201,7 +1214,11 @@ export class Page {
   private onChildDetached(sessionId: string): void {
     this.childSessions.delete(sessionId);
     this.workerSessions.delete(sessionId);
-    for (const frame of this.frameMap.values()) if (frame.sessionId === sessionId) this.worlds.delete(frame.id);
+    for (const frame of Array.from(this.frameMap.values())) {
+      if (frame.sessionId !== sessionId) continue;
+      this.worlds.delete(frame.id);
+      this.frameMap.delete(frame.id);
+    }
   }
 
   private onEvent(event: TabEvent): void {
@@ -1626,7 +1643,7 @@ export class Locator {
   }
 
   private async withElement<T>(action: (handle: Handle) => Promise<T>, timeout = LOCATOR_TIMEOUT_MS, visible = true): Promise<T> {
-    for (;;) {
+    for (let stale = 0; ; ) {
       await this.page.gate();
       const handle = await this.resolve({ timeout, visible });
       try {
@@ -1634,6 +1651,10 @@ export class Locator {
         return await this.page.inAction(() => action(handle));
       } catch (error) {
         if (error instanceof PausedMidAction) continue;
+        if (stale < STALE_RETRIES && isStaleError(error)) {
+          stale += 1;
+          continue;
+        }
         throw error;
       } finally {
         await this.releaseHandle(handle);
