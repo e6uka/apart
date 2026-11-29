@@ -141,7 +141,10 @@ function parseFlags(args: string[]): { positional: string[]; flags: Map<string, 
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg.startsWith("--")) {
-      const [name, inline] = arg.slice(2).split("=", 2);
+      const body = arg.slice(2);
+      const equals = body.indexOf("=");
+      const name = equals < 0 ? body : body.slice(0, equals);
+      const inline = equals < 0 ? undefined : body.slice(equals + 1);
       if (inline !== undefined) flags.set(name, inline);
       else if (["file", "timeout", "port", "browser", "agent"].includes(name) && i + 1 < args.length) flags.set(name, args[++i]);
       else flags.set(name, true);
@@ -361,14 +364,26 @@ async function commandRepl(positional: string[], flags: Map<string, string | tru
     return;
   }
   const { agent, agentPid } = detectAgent(process.env, cleanAgent(named));
+  let finished = false;
   await talk(socket, { type: "run", code, timeoutMs, browser, ...(agent ? { agent } : {}), ...(agentPid ? { agentPid } : {}) }, (message) => {
     if (message.type === "out") process.stdout.write(`${message.text}\n`);
     else if (message.type === "done") {
+      finished = true;
       const style = createStyle();
       process.stdout.write(message.ok ? `${style.ok(`[ok ${(message.elapsedMs / 1000).toFixed(1)}s]`)}\n` : `${style.bad(`[error ${message.error}]`)}\n`);
       return true;
     }
   });
+  if (!finished) console.log(createStyle().bad("[error the apart daemon closed the connection before the script finished; run apart daemon status]"));
+}
+
+async function waitForDaemonExit(pid: number): Promise<void> {
+  const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const current = await daemonStatus();
+    if (!current || current.pid !== pid) return;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
 }
 
 async function commandDaemon(positional: string[], flags: Map<string, string | true>): Promise<number> {
@@ -398,13 +413,14 @@ async function commandDaemon(positional: string[], flags: Map<string, string | t
       console.log("The daemon is not running.");
       return 0;
     }
+    const running = await daemonStatus();
     await talk(socket, { type: "stop" }, (message) => message.type === "stopping");
+    if (running) await waitForDaemonExit(running.pid);
     console.log("The daemon stopped.");
     return 0;
   }
   if (action === "restart") {
     await commandDaemon(["stop"], flags);
-    await new Promise((resolve) => setTimeout(resolve, 300));
     return commandDaemon(["start"], flags);
   }
   const status = await daemonStatus();
