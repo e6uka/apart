@@ -380,6 +380,8 @@ function scheduleRetry(): void {
   }, delay);
 }
 
+let replaced = false;
+
 function connect(): Promise<void> {
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return Promise.resolve();
   connecting ??= openSocket().finally(() => {
@@ -435,6 +437,7 @@ async function openSocket(): Promise<void> {
   ws.onclose = (event) => {
     if (socket !== ws) return;
     socket = null;
+    replaced = event.code === 1012;
     void detachAll();
     void closeCreatedTabs();
     const state = event.code === 1012 ? "replaced" : event.code === 4003 ? "rejected" : "disconnected";
@@ -446,12 +449,21 @@ async function openSocket(): Promise<void> {
 }
 
 function reconnect(): void {
+  replaced = false;
   if (socket) {
     const current = socket;
     socket = null;
     current.close(1000, "settings changed");
+    void detachAll();
+    void closeCreatedTabs();
+    void chrome.storage.local.set({ current: null });
   }
   void connect();
+}
+
+async function reconnectUnlessReplaced(): Promise<void> {
+  if (replaced || ((await chrome.storage.local.get("status")).status as { state?: string } | undefined)?.state === "replaced") return;
+  await connect();
 }
 
 async function ensureAlarm(): Promise<void> {
@@ -469,7 +481,7 @@ chrome.runtime.onStartup.addListener(() => {
   void connect();
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) void connect();
+  if (alarm.name === ALARM_NAME) void reconnectUnlessReplaced();
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
@@ -479,6 +491,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "apart:connect") {
+    replaced = false;
     void connect().then(() => sendResponse({ ok: true }), (error) => sendResponse({ ok: false, error: String(error) }));
     return true;
   }
