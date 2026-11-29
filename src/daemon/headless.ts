@@ -69,6 +69,7 @@ export interface HeadlessOptions {
 export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
   readonly headless = true;
   private child: ChildProcess | null = null;
+  private closing: Promise<void> | null = null;
   private input: Writable | null = null;
   private starting: Promise<void> | null = null;
   private pending = new Map<number, Pending>();
@@ -88,13 +89,14 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
   }
 
   get connected(): boolean {
-    return this.child !== null && this.input !== null;
+    return this.child !== null && this.input !== null && this.closing === null;
   }
 
   async acquire(): Promise<void> {
     this.users += 1;
     this.cancelIdle();
     try {
+      if (this.closing) await this.closing;
       if (!this.connected) {
         this.starting ??= this.launch().finally(() => {
           this.starting = null;
@@ -198,16 +200,21 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
     return () => this.off(name, listener);
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
     this.cancelIdle();
     const child = this.child;
-    if (!child) return;
-    this.options.log?.("closing headless Chrome");
-    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
-    await this.call("Browser.close", {}, undefined, CLOSE_GRACE_MS).catch(() => undefined);
-    const timer = setTimeout(() => child.kill("SIGKILL"), CLOSE_GRACE_MS);
-    await exited;
-    clearTimeout(timer);
+    if (!child) return Promise.resolve();
+    this.closing ??= (async () => {
+      this.options.log?.("closing headless Chrome");
+      const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      await this.call("Browser.close", {}, undefined, CLOSE_GRACE_MS).catch(() => undefined);
+      const timer = setTimeout(() => child.kill("SIGKILL"), CLOSE_GRACE_MS);
+      await exited;
+      clearTimeout(timer);
+    })().finally(() => {
+      this.closing = null;
+    });
+    return this.closing;
   }
 
   kill(): void {
