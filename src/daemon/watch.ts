@@ -395,6 +395,7 @@ export class Watcher {
   consoleOn = false;
   networkOn = false;
   private liveSince = Infinity;
+  private replaying = 0;
   private enriching: Promise<void>[] = [];
   private readonly messages: ConsoleMessage[] = [];
   private readonly errors: Error[] = [];
@@ -408,6 +409,11 @@ export class Watcher {
 
   constructor(private readonly send: Send, private readonly emit: Emit, private readonly log: Log) {}
 
+  navigated(): void {
+    this.messages.length = 0;
+    this.errors.length = 0;
+  }
+
   consoleMessages(): ConsoleMessage[] { return [...this.messages]; }
   pageErrors(): Error[] { return [...this.errors]; }
 
@@ -420,14 +426,23 @@ export class Watcher {
       return;
     }
     this.liveSince = Date.now();
-    await Promise.all(sessions.map((sessionId) => this.enableConsole(sessionId)));
+    this.replaying += 1;
+    try {
+      await Promise.all(sessions.map((sessionId) => this.enableConsole(sessionId)));
+    } finally {
+      this.replaying -= 1;
+    }
     await Promise.all(this.enriching.splice(0));
   }
 
   async startNetwork(sessions: (string | undefined)[]): Promise<void> {
     if (this.networkOn) return;
     this.networkOn = true;
-    await Promise.all(sessions.map((sessionId) => this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch(() => undefined)));
+    await Promise.all(sessions.map((sessionId) => this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch((error) => {
+      if (sessionId !== undefined) return;
+      this.networkOn = false;
+      throw error;
+    })));
   }
 
   attachSession(sessionId: string): void {
@@ -437,14 +452,23 @@ export class Watcher {
 
   detachSession(sessionId: string): void {
     for (const key of this.ownContexts) if (key.startsWith(`${sessionId}:`)) this.ownContexts.delete(key);
-    for (const [key, request] of this.inflight) {
+    const prefix = `${sessionId}|`;
+    for (const [key, request] of Array.from(this.inflight)) {
       if (request.sessionId !== sessionId) continue;
-      this.inflight.delete(key);
+      this.forget(key);
       request._fail("net::ERR_ABORTED");
+      this.emit("requestfailed", request);
     }
+    for (const [key, socket] of Array.from(this.sockets)) {
+      if (!key.startsWith(prefix)) continue;
+      this.sockets.delete(key);
+      socket._emit("close", undefined);
+    }
+    for (const map of [this.pendingRequestExtra, this.pendingResponseExtra]) for (const key of Array.from(map.keys())) if (key.startsWith(prefix)) map.delete(key);
   }
 
   handle(method: string, params: Params, sessionId: string | undefined): boolean {
+    if (method.startsWith("Network.") && !this.networkOn) return false;
     switch (method) {
       case "Runtime.executionContextCreated":
         if (params.context?.name === "__apart") this.ownContexts.add(`${sessionId ?? ""}:${params.context.id}`);
@@ -517,9 +541,9 @@ export class Watcher {
     return `${sessionId ?? ""}|${String(params.requestId)}`;
   }
 
-  private remember(message: ConsoleMessage | null, error: Error | null, key: string, timestamp: number): boolean {
-    if (this.seen.has(key)) return false;
-    if (this.seen.size >= MAX_SEEN_KEYS) this.seen.clear();
+  private remember(message: ConsoleMessage | null, error: Error | null, key: string, timestamp: number): { added: boolean; live: boolean } {
+    if (this.seen.has(key)) return { added: false, live: false };
+    if (this.seen.size >= MAX_SEEN_KEYS) this.seen.delete(this.seen.values().next().value as string);
     this.seen.add(key);
     const live = timestamp >= this.liveSince;
     if (message) {
@@ -532,7 +556,7 @@ export class Watcher {
       if (this.errors.length > MAX_BUFFERED) this.errors.shift();
       if (live) this.emit("pageerror", error);
     }
-    return live;
+    return { added: true, live };
   }
 
   private onConsole(params: Params, sessionId: string | undefined): void {
@@ -540,16 +564,18 @@ export class Watcher {
     const args: RemoteObject[] = Array.isArray(params.args) ? params.args : [];
     const timestamp = Number(params.timestamp ?? Date.now());
     const message = new ConsoleMessage(String(params.type ?? "log"), formatConsole(args), args.map(plainValue), locationFrom(params.stackTrace?.callFrames), "console", timestamp);
-    const live = this.remember(message, null, `c|${sessionId ?? ""}|${params.executionContextId}|${params.timestamp}|${params.type}|${message.text().slice(0, 200)}`, timestamp);
-    if (!live && args.some((arg) => arg.objectId && !arg.preview)) this.enriching.push(this.enrich(message, args, sessionId));
+    const { added, live } = this.remember(message, null, `c|${sessionId ?? ""}|${params.executionContextId}|${params.timestamp}|${params.type}|${message.text().slice(0, 200)}`, timestamp);
+    if (added && !live && args.some((arg) => arg.objectId && !arg.preview)) {
+      const enriching = this.enrich(message, args, sessionId).catch(() => undefined);
+      if (this.replaying) this.enriching.push(enriching);
+    }
   }
 
   private async enrich(message: ConsoleMessage, args: RemoteObject[], sessionId: string | undefined): Promise<void> {
     const filled = await Promise.all(args.map(async (arg) => {
       if (!arg.objectId || arg.preview) return arg;
-      const { result } = await this.send<{ result: { name: string; enumerable?: boolean; value?: RemoteObject }[] }>("Runtime.getProperties", { objectId: arg.objectId, ownProperties: true, generatePreview: true }, sessionId)
-        .catch(() => ({ result: [] as { name: string; enumerable?: boolean; value?: RemoteObject }[] }));
-      const properties = result.filter((entry) => entry.enumerable && entry.value).map((entry) => {
+      const reply = await this.send<{ result?: { name: string; enumerable?: boolean; value?: RemoteObject }[] }>("Runtime.getProperties", { objectId: arg.objectId, ownProperties: true, generatePreview: true }, sessionId).catch(() => null);
+      const properties = (Array.isArray(reply?.result) ? reply.result : []).filter((entry) => entry.enumerable && entry.value).map((entry) => {
         const value = entry.value as RemoteObject;
         return { name: entry.name, type: value.type, subtype: value.subtype, value: "value" in value ? String(value.value) : value.unserializableValue ?? value.description, valuePreview: value.preview };
       });
@@ -571,8 +597,10 @@ export class Watcher {
   }
 
   private onRequest(params: Params, sessionId: string | undefined): void {
+    if (params.type === "Preflight" || String(params.request?.url ?? "").startsWith("data:")) return;
     const key = this.key(params, sessionId);
     const previous = this.inflight.get(key) ?? null;
+    if (previous && !params.redirectResponse) previous._fail("net::ERR_ABORTED");
     if (previous && params.redirectResponse) {
       const redirect = new Response(params.redirectResponse, previous, this.send, true, Boolean(params.redirectHasExtraInfo));
       this.takeResponseExtra(key, redirect);

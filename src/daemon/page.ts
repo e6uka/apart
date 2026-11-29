@@ -543,7 +543,8 @@ export class Page {
     const wantConsole = count(CONSOLE_EVENTS) > 0 || this.consoleReaders > 0;
     if (wantConsole !== this.watch.consoleOn) steps.push(this.watch.setConsole(wantConsole, this.watchSessions()));
     if (count(NETWORK_EVENTS) > 0 && !this.watch.networkOn) steps.push(this.watch.startNetwork(this.watchSessions()));
-    if (steps.length) this.watchReady = Promise.all([this.watchReady, ...steps]).then(() => undefined);
+    const logged = (step: Promise<void>) => step.catch((error) => this.log(`[watching the console or network failed: ${error instanceof Error ? error.message : String(error)}]`));
+    if (steps.length) this.watchReady = Promise.all([this.watchReady, ...steps.map(logged)]).then(() => undefined);
   }
 
   private async readConsole(): Promise<void> {
@@ -1310,6 +1311,7 @@ export class Page {
           this.currentUrl = params.frame.url;
           this.mainFrameId = params.frame.id;
           this.worlds.clear();
+          this.watch.navigated();
           this.onVisit(params.frame.url);
         } else {
           this.worlds.delete(params.frame.id);

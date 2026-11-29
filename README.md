@@ -305,7 +305,7 @@ pg.on("response", async (res) => {
 - **Response:** `url()`, `status()`, `statusText()`, `ok()`, `headers()`, `allHeaders()`, `headerValue(name)`, `body()` → `Buffer`, `text()`, `json()`, `request()`, `mimeType()`, `protocol()`, `fromCache()`, `fromServiceWorker()`, `serverAddr()`, `securityDetails()`, `finished()`
 - **WebSocket** (from the `"websocket"` event): `url()`, `isClosed()`, and `on`, `once`, `off` for `"framesent"` and `"framereceived"` (`{ opcode, payload }`, a string or a `Buffer` for binary frames), `"close"` and `"socketerror"`
 
-`headers()` holds what the page asked for. `allHeaders()` adds what was actually sent and received on the wire, including `cookie` and `set-cookie`. Header names are lowercase. Request payloads up to 10 MB are kept. Bodies are fetched from Chrome when the script asks for them, and Chrome drops them after a while or when the page navigates away, so read the bodies you need inside the handler or straight after `waitForResponse`.
+`headers()` holds what the page asked for. `allHeaders()` adds what was actually sent and received on the wire, including `cookie` and `set-cookie`. Header names are lowercase. CORS preflight requests and `data:` URLs are not reported. Request payloads up to 10 MB are kept. Bodies are fetched from Chrome when the script asks for them, and Chrome drops them after a while or when the page navigates away, so read the bodies you need inside the handler or straight after `waitForResponse`.
 
 ## Security model
 

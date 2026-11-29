@@ -110,4 +110,46 @@ describe("console and network domains", () => {
     expect((await responses[1].allHeaders())["set-cookie"]).toBe("sid=1");
     expect((await responses[0].allHeaders())["set-cookie"]).toBeUndefined();
   });
+
+  it("skips preflights and data URLs, and ignores network events nobody is watching", async () => {
+    const { page, fire } = await attach();
+    await page.setOffline(true);
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "early", request: { url: "https://site.test/early", method: "GET", headers: {} }, type: "Fetch" } });
+    await page.setOffline(false);
+    const urls: string[] = [];
+    page.on("request", (request) => urls.push(request.url())).on("requestfinished", (request) => urls.push(`done ${request.url()}`));
+    await flush();
+    fire({ method: "Network.loadingFinished", params: { requestId: "early", timestamp: 1 } });
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "p1", request: { url: "https://api.test/x", method: "OPTIONS", headers: {} }, type: "Preflight" } });
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "d1", request: { url: "data:text/plain,hi", method: "GET", headers: {} }, type: "Other" } });
+    fire({ method: "Network.requestWillBeSent", params: { requestId: "r1", request: { url: "https://api.test/x", method: "POST", headers: {} }, type: "Fetch" } });
+    fire({ method: "Network.loadingFinished", params: { requestId: "r1", timestamp: 2 } });
+    expect(urls).toEqual(["https://api.test/x", "done https://api.test/x"]);
+  });
+
+  it("fails requests and closes sockets of a frame that goes away", async () => {
+    const { page, fire } = await attach();
+    const failed: string[] = [];
+    const closed: string[] = [];
+    page.on("requestfailed", (request) => failed.push(`${request.url()} ${request.failure()?.errorText}`));
+    page.on("websocket", (socket) => socket.on("close", () => closed.push(socket.url())));
+    await flush();
+    fire({ method: "Target.attachedToTarget", params: { sessionId: "f1", targetInfo: { type: "iframe", targetId: "f1" } } });
+    fire({ method: "Network.requestWillBeSent", sessionId: "f1", params: { requestId: "r1", request: { url: "https://frame.test/slow", method: "GET", headers: {} }, type: "Fetch" } });
+    fire({ method: "Network.webSocketCreated", sessionId: "f1", params: { requestId: "w1", url: "wss://frame.test/live" } });
+    fire({ method: "Target.detachedFromTarget", params: { sessionId: "f1" } });
+    await flush();
+    expect(failed).toEqual(["https://frame.test/slow net::ERR_ABORTED"]);
+    expect(closed).toEqual(["wss://frame.test/live"]);
+  });
+
+  it("starts the console history over when the page navigates", async () => {
+    const { page, fire } = await attach();
+    page.on("console", () => undefined);
+    await flush();
+    fire({ method: "Runtime.consoleAPICalled", params: { type: "log", executionContextId: 1, timestamp: Date.now() + 1000, args: [{ type: "string", value: "old page" }] } });
+    expect((await page.consoleMessages()).map((message) => message.text())).toEqual(["old page"]);
+    fire({ method: "Page.frameNavigated", params: { frame: { id: "main", url: "https://site.test/next" } } });
+    expect(await page.consoleMessages()).toEqual([]);
+  });
 });
