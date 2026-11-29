@@ -1,0 +1,98 @@
+import { mkdtempSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import type { BrowserBackend, TabEvent } from "../src/daemon/backend";
+import { Page } from "../src/daemon/page";
+
+function fakeBackend() {
+  const sent: string[] = [];
+  let listener: (event: TabEvent) => void = () => undefined;
+  const backend: BrowserBackend = {
+    connected: true,
+    headless: true,
+    async request<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+      if (method === "debugger.send") {
+        const command = String(params.method);
+        if (/^(Network|Runtime|Log)\.(enable|disable)$/.test(command)) sent.push(`${command}${params.sessionId ? `@${String(params.sessionId)}` : ""}`);
+        if (command === "Page.getFrameTree") return { frameTree: { frame: { id: "main", url: "about:blank" } } } as T;
+        return {} as T;
+      }
+      if (method === "downloads.enable") return { mode: "direct", downloadPath: os.tmpdir() } as T;
+      return true as T;
+    },
+    listTabs: async () => [],
+    onTab(_tabId, next) {
+      listener = next;
+      return () => undefined;
+    },
+  };
+  return { backend, sent, fire: (event: TabEvent) => listener(event) };
+}
+
+async function attach() {
+  const fake = fakeBackend();
+  const page = await Page.attach(fake.backend, 1, "owned", mkdtempSync(path.join(os.tmpdir(), "apart-domains-")), "about:blank", undefined, undefined, undefined, false);
+  return { ...fake, page };
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("console and network domains", () => {
+  it("stays quiet until a script listens", async () => {
+    const { page, sent } = await attach();
+    page.on("dialog", () => undefined);
+    await page.setOffline(true);
+    await page.setOffline(false);
+    await flush();
+    expect(sent).toEqual(["Network.enable", "Network.disable"]);
+  });
+
+  it("turns console capture off with the last listener and keeps network on", async () => {
+    const { page, sent } = await attach();
+    const onConsole = () => undefined;
+    const onError = () => undefined;
+    page.on("console", onConsole).on("pageerror", onError).on("response", () => undefined);
+    await flush();
+    expect(sent.sort()).toEqual(["Log.enable", "Network.enable", "Runtime.enable"]);
+    sent.length = 0;
+    page.off("console", onConsole);
+    await flush();
+    expect(sent).toEqual([]);
+    page.off("pageerror", onError);
+    await page.setOffline(true);
+    await page.setOffline(false);
+    await flush();
+    expect(sent.sort()).toEqual(["Log.disable", "Network.enable", "Runtime.disable"]);
+  });
+
+  it("reads console history without leaving the Runtime domain on", async () => {
+    const { page, sent } = await attach();
+    expect(await page.consoleMessages()).toEqual([]);
+    await flush();
+    expect(sent.sort()).toEqual(["Log.disable", "Log.enable", "Runtime.disable", "Runtime.enable"]);
+  });
+
+  it("enables watched domains on frames and workers that attach later", async () => {
+    const { page, sent, fire } = await attach();
+    page.on("console", () => undefined).on("request", () => undefined);
+    await flush();
+    sent.length = 0;
+    fire({ method: "Target.attachedToTarget", params: { sessionId: "w1", targetInfo: { type: "worker", targetId: "w1" } } });
+    await flush();
+    expect(sent.sort()).toEqual(["Log.enable@w1", "Network.enable@w1", "Runtime.enable@w1"]);
+  });
+
+  it("ignores console output from apart's own isolated world", async () => {
+    const { page, fire } = await attach();
+    const texts: string[] = [];
+    page.on("console", (message) => texts.push(message.text()));
+    await flush();
+    const now = Date.now() + 1000;
+    fire({ method: "Runtime.executionContextCreated", params: { context: { id: 7, name: "__apart" } } });
+    fire({ method: "Runtime.consoleAPICalled", params: { type: "log", executionContextId: 7, timestamp: now, args: [{ type: "string", value: "internal" }] } });
+    fire({ method: "Runtime.consoleAPICalled", params: { type: "log", executionContextId: 1, timestamp: now, args: [{ type: "string", value: "page" }] } });
+    await flush();
+    expect(texts).toEqual(["page"]);
+  });
+});

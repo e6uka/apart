@@ -1,0 +1,675 @@
+import util from "node:util";
+
+type Send = <T = Record<string, any>>(method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<T>;
+type Emit = (event: WatchEvent, value: unknown) => void;
+type Log = (text: string) => void;
+type Params = Record<string, any>;
+type Listener = (value: any) => unknown;
+
+export type WatchEvent = "console" | "pageerror" | "request" | "response" | "requestfinished" | "requestfailed" | "websocket";
+export const CONSOLE_EVENTS: WatchEvent[] = ["console", "pageerror"];
+export const NETWORK_EVENTS: WatchEvent[] = ["request", "response", "requestfinished", "requestfailed", "websocket"];
+export const NETWORK_ENABLE_PARAMS = { maxPostDataSize: 10 * 1024 * 1024 };
+
+const MAX_BUFFERED = 200;
+const MAX_SEEN_KEYS = 5000;
+const MAX_PENDING_KEYS = 1000;
+const EXTRA_INFO_GRACE_MS = 1000;
+const EXTRA_INFO_WAIT_MS = 3000;
+const MAX_RECENT_REQUESTS = 500;
+const LOG_LEVELS: Record<string, string> = { verbose: "debug", info: "info", warning: "warning", error: "error" };
+const RESOURCE_TYPES: Record<string, string> = { XHR: "xhr", EventSource: "eventsource", WebSocket: "websocket", TextTrack: "texttrack", CSPViolationReport: "cspviolationreport" };
+
+interface RemoteObject { type: string; objectId?: string; subtype?: string; value?: unknown; unserializableValue?: string; description?: string; className?: string; preview?: ObjectPreview }
+interface ObjectPreview { type: string; subtype?: string; description?: string; overflow?: boolean; properties?: { name: string; type: string; subtype?: string; value?: string; valuePreview?: ObjectPreview }[]; entries?: { key?: ObjectPreview; value: ObjectPreview }[] }
+interface CallFrame { url: string; lineNumber: number; columnNumber: number }
+export interface ConsoleLocation { url: string; lineNumber: number; columnNumber: number }
+export interface RequestTiming {
+  startTime: number; domainLookupStart: number; domainLookupEnd: number; connectStart: number; secureConnectionStart: number;
+  connectEnd: number; requestStart: number; responseStart: number; responseEnd: number;
+}
+
+function lowerKeys(headers: Record<string, unknown> | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [name, value] of Object.entries(headers ?? {})) {
+    const key = name.toLowerCase();
+    out[key] = key in out ? `${out[key]}\n${String(value)}` : String(value);
+  }
+  return out;
+}
+
+function wait(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms).unref?.());
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve: (value: T) => void = () => undefined;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function previewValue(property: { type: string; subtype?: string; value?: string; valuePreview?: ObjectPreview }): unknown {
+  if (property.valuePreview) return fromPreview(property.valuePreview);
+  switch (property.type) {
+    case "number": return Number(property.value);
+    case "boolean": return property.value === "true";
+    case "undefined": return undefined;
+    case "object": return property.subtype === "null" ? null : property.value;
+    default: return property.value;
+  }
+}
+
+function fromPreview(preview: ObjectPreview): unknown {
+  if (preview.entries && (preview.subtype === "map" || preview.subtype === "set")) {
+    return preview.subtype === "map"
+      ? Object.fromEntries(preview.entries.map((entry) => [String(entry.key ? fromPreview(entry.key) : ""), fromPreview(entry.value)]))
+      : preview.entries.map((entry) => fromPreview(entry.value));
+  }
+  if (!preview.properties) return preview.description;
+  if (preview.subtype === "array" || preview.subtype === "typedarray") return preview.properties.filter((p) => /^\d+$/.test(p.name)).map(previewValue);
+  if (preview.subtype === "error" || preview.subtype === "regexp" || preview.subtype === "date" || preview.subtype === "node" || preview.type === "function") return preview.description;
+  return Object.fromEntries(preview.properties.map((property) => [property.name, previewValue(property)]));
+}
+
+function plainValue(object: RemoteObject): unknown {
+  if (object.type === "undefined") return undefined;
+  if (object.unserializableValue !== undefined) {
+    if (object.type === "bigint") return object.unserializableValue;
+    return Number(object.unserializableValue);
+  }
+  if ("value" in object) return object.value;
+  if (object.subtype === "null") return null;
+  if (object.preview) return fromPreview(object.preview);
+  return object.description ?? `[${object.type}]`;
+}
+
+function textOf(object: RemoteObject): string {
+  if (object.type === "string") return String(object.value);
+  if (object.type === "undefined") return "undefined";
+  if (object.unserializableValue !== undefined) return object.unserializableValue;
+  if ("value" in object && object.type !== "object") return String(object.value);
+  if (object.subtype === "null") return "null";
+  if (object.type === "function" || object.subtype === "error" || object.subtype === "regexp" || object.subtype === "date" || object.subtype === "node") return object.description ?? "";
+  if (object.preview) {
+    const value = fromPreview(object.preview);
+    if (typeof value === "string") return value;
+    try { return JSON.stringify(value); } catch { return object.description ?? ""; }
+  }
+  return object.description ?? `[${object.type}]`;
+}
+
+function formatConsole(args: RemoteObject[]): string {
+  if (!args.length) return "";
+  const [first, ...rest] = args;
+  if (first.type !== "string" || !/%[sdifoOc]/.test(String(first.value))) return args.map(textOf).join(" ");
+  let index = 0;
+  const head = String(first.value).replace(/%([sdifoOc%])/g, (token, kind: string) => {
+    if (kind === "%") return "%";
+    if (index >= rest.length) return token;
+    const arg = rest[index++];
+    if (kind === "c") return "";
+    if (kind === "d" || kind === "i") return String(Math.trunc(Number(plainValue(arg))));
+    if (kind === "f") return String(Number(plainValue(arg)));
+    return textOf(arg);
+  });
+  return [head, ...rest.slice(index).map(textOf)].join(" ");
+}
+
+function locationFrom(frames: CallFrame[] | undefined, fallback?: Partial<ConsoleLocation>): ConsoleLocation {
+  const top = frames?.[0];
+  return { url: top?.url ?? fallback?.url ?? "", lineNumber: top?.lineNumber ?? fallback?.lineNumber ?? 0, columnNumber: top?.columnNumber ?? fallback?.columnNumber ?? 0 };
+}
+
+function urlMatches(pattern: string | RegExp | ((url: string) => unknown), url: string): unknown {
+  if (typeof pattern === "function") return pattern(url);
+  if (Object.prototype.toString.call(pattern) === "[object RegExp]") {
+    const regex = pattern as RegExp;
+    regex.lastIndex = 0;
+    return regex.test(url);
+  }
+  const glob = String(pattern);
+  if (url === glob) return true;
+  if (!/[*?]/.test(glob)) return false;
+  const escaped = glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*\*/g, "\u0000").replace(/\*/g, "[^/]*").replace(/\u0000/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`).test(url);
+}
+
+export function requestMatcher(match: string | RegExp | ((value: any) => unknown)): (value: { url(): string }) => unknown {
+  if (typeof match === "function") return match;
+  return (value) => urlMatches(match, value.url());
+}
+
+export class ConsoleMessage {
+  constructor(
+    private readonly kind: string,
+    private message: string,
+    private values: unknown[],
+    private readonly where: ConsoleLocation,
+    private readonly origin: string,
+    private readonly time: number,
+  ) {}
+
+  type(): string { return this.kind; }
+  text(): string { return this.message; }
+  args(): unknown[] { return this.values; }
+  location(): ConsoleLocation { return this.where; }
+  source(): string { return this.origin; }
+  timestamp(): number { return this.time; }
+  toString(): string { return this.message; }
+  toJSON() { return { type: this.kind, text: this.message, source: this.origin, location: this.where, timestamp: this.time }; }
+  [util.inspect.custom]() { return `ConsoleMessage(${this.kind}: ${this.message})`; }
+
+  _refresh(args: RemoteObject[]): void {
+    this.message = formatConsole(args);
+    this.values = args.map(plainValue);
+  }
+}
+
+export class Request {
+  private extraHeaders: Record<string, string> | null = null;
+  private answer: Response | null = null;
+  private failed: { errorText: string } | null = null;
+  private next: Request | null = null;
+  private cached = false;
+  private endTime = -1;
+  private readonly answered = deferred<Response | null>();
+  private readonly settled = deferred<void>();
+  private readonly extraArrived = deferred<void>();
+
+  constructor(private readonly info: Params, readonly sessionId: string | undefined, private readonly previous: Request | null) {
+    if (previous) previous.next = this;
+  }
+
+  get id(): string { return String(this.info.requestId); }
+  url(): string { return String(this.info.request.url) + (this.info.request.urlFragment ?? ""); }
+  method(): string { return String(this.info.request.method); }
+  headers(): Record<string, string> { return lowerKeys(this.info.request.headers); }
+  async allHeaders(): Promise<Record<string, string>> {
+    if (!this.extraHeaders) {
+      const response = await Promise.race([this.answered.promise, wait(EXTRA_INFO_GRACE_MS).then(() => null)]);
+      if (response?._expectsExtra()) await Promise.race([this.extraArrived.promise, wait(EXTRA_INFO_WAIT_MS)]);
+    }
+    return { ...this.headers(), ...(this.extraHeaders ?? {}) };
+  }
+  async headerValue(name: string): Promise<string | null> { return (await this.allHeaders())[name.toLowerCase()] ?? null; }
+  postDataBuffer(): Buffer | null {
+    const request = this.info.request;
+    if (Array.isArray(request.postDataEntries) && request.postDataEntries.length) {
+      return Buffer.concat(request.postDataEntries.map((entry: { bytes?: string }) => Buffer.from(entry.bytes ?? "", "base64")));
+    }
+    return typeof request.postData === "string" ? Buffer.from(request.postData) : null;
+  }
+  postData(): string | null { return this.postDataBuffer()?.toString("utf8") ?? null; }
+  postDataJSON(): unknown {
+    const data = this.postData();
+    if (data === null) return null;
+    if ((this.headers()["content-type"] ?? "").includes("application/x-www-form-urlencoded")) return Object.fromEntries(new URLSearchParams(data));
+    try {
+      return JSON.parse(data);
+    } catch {
+      throw new Error(`The payload of ${this.method()} ${this.url()} is not JSON`);
+    }
+  }
+  resourceType(): string {
+    const type = String(this.info.type ?? "Other");
+    return RESOURCE_TYPES[type] ?? type.toLowerCase();
+  }
+  isNavigationRequest(): boolean { return this.info.requestId === this.info.loaderId && this.info.type === "Document"; }
+  frameId(): string | null { return this.info.frameId ?? null; }
+  initiator(): { type: string; url?: string } { return { type: String(this.info.initiator?.type ?? "other"), ...(this.info.initiator?.url ? { url: this.info.initiator.url } : {}) }; }
+  redirectedFrom(): Request | null { return this.previous; }
+  redirectedTo(): Request | null { return this.next; }
+  failure(): { errorText: string } | null { return this.failed; }
+  response(): Promise<Response | null> { return this.answered.promise; }
+  wallTime(): number { return Number(this.info.wallTime ?? 0) * 1000; }
+  timing(): RequestTiming {
+    const timing = this.answer?.rawTiming();
+    const offset = (value: number | undefined) => (typeof value === "number" && value >= 0 ? value : -1);
+    const responseEnd = this.endTime >= 0 && timing ? (this.endTime - timing.requestTime) * 1000 : -1;
+    return {
+      startTime: this.wallTime(),
+      domainLookupStart: offset(timing?.dnsStart), domainLookupEnd: offset(timing?.dnsEnd),
+      connectStart: offset(timing?.connectStart), secureConnectionStart: offset(timing?.sslStart), connectEnd: offset(timing?.connectEnd),
+      requestStart: offset(timing?.sendStart), responseStart: offset(timing?.receiveHeadersEnd), responseEnd,
+    };
+  }
+  toJSON() { return { method: this.method(), url: this.url(), resourceType: this.resourceType(), status: this.answer?.status() ?? null, failure: this.failed?.errorText ?? null }; }
+  [util.inspect.custom]() { return `Request(${this.method()} ${this.url()}${this.answer ? ` ${this.answer.status()}` : ""}${this.failed ? ` ${this.failed.errorText}` : ""})`; }
+
+  _hasExtra(): boolean { return this.extraHeaders !== null; }
+  _setExtra(headers: Record<string, unknown>): void {
+    this.extraHeaders = lowerKeys(headers);
+    this.extraArrived.resolve();
+  }
+  _markCached(): void { this.cached = true; }
+  _wasCached(): boolean { return this.cached; }
+  _response(): Response | null { return this.answer; }
+  _respond(response: Response): void {
+    this.answer = response;
+    this.answered.resolve(response);
+  }
+  _finish(timestamp: number): void {
+    this.endTime = timestamp;
+    this.answered.resolve(null);
+    this.answer?._settle(null);
+    this.settled.resolve();
+  }
+  _fail(errorText: string): void {
+    this.failed = { errorText };
+    this.answered.resolve(null);
+    this.answer?._settle(errorText);
+    this.settled.resolve();
+  }
+}
+
+export class Response {
+  private extraHeaders: Record<string, string> | null = null;
+  private extraStatus: number | null = null;
+  private failure: string | null | undefined = undefined;
+  private bodyBytes: Promise<Buffer> | null = null;
+  private readonly done = deferred<string | null>();
+  private readonly extraArrived = deferred<void>();
+
+  constructor(private readonly info: Params, private readonly owner: Request, private readonly send: Send, private readonly isRedirect: boolean, private readonly hasExtraInfo: boolean) {}
+
+  url(): string { return String(this.info.url); }
+  status(): number { return Number(this.extraStatus ?? this.info.status); }
+  statusText(): string { return String(this.info.statusText ?? ""); }
+  ok(): boolean { return this.status() === 0 || (this.status() >= 200 && this.status() <= 299); }
+  headers(): Record<string, string> { return lowerKeys(this.info.headers); }
+  async allHeaders(): Promise<Record<string, string>> {
+    if (!this.extraHeaders && this.hasExtraInfo) await Promise.race([this.extraArrived.promise, wait(EXTRA_INFO_WAIT_MS)]);
+    return { ...this.headers(), ...(this.extraHeaders ?? {}) };
+  }
+  async headerValue(name: string): Promise<string | null> { return (await this.allHeaders())[name.toLowerCase()] ?? null; }
+  request(): Request { return this.owner; }
+  mimeType(): string { return String(this.info.mimeType ?? ""); }
+  protocol(): string { return String(this.info.protocol ?? ""); }
+  fromCache(): boolean { return Boolean(this.info.fromDiskCache || this.info.fromPrefetchCache || this.owner._wasCached()); }
+  fromServiceWorker(): boolean { return Boolean(this.info.fromServiceWorker); }
+  serverAddr(): { ipAddress: string; port: number } | null {
+    return this.info.remoteIPAddress ? { ipAddress: String(this.info.remoteIPAddress), port: Number(this.info.remotePort ?? 0) } : null;
+  }
+  securityDetails(): { protocol: string; subjectName: string; issuer: string; validFrom: number; validTo: number } | null {
+    const details = this.info.securityDetails;
+    return details ? { protocol: details.protocol, subjectName: details.subjectName, issuer: details.issuer, validFrom: details.validFrom, validTo: details.validTo } : null;
+  }
+  async finished(): Promise<Error | null> {
+    const failure = await this.done.promise;
+    return failure ? new Error(failure) : null;
+  }
+  body(): Promise<Buffer> {
+    this.bodyBytes ??= this.readBody();
+    return this.bodyBytes;
+  }
+  async text(): Promise<string> { return (await this.body()).toString("utf8"); }
+  async json(): Promise<unknown> {
+    const text = await this.text();
+    try {
+      return JSON.parse(text);
+    } catch {
+      throw new Error(`The response from ${this.url()} is not JSON: ${text.slice(0, 80)}`);
+    }
+  }
+  toJSON() { return { status: this.status(), url: this.url(), mimeType: this.mimeType() }; }
+  [util.inspect.custom]() { return `Response(${this.status()} ${this.url()})`; }
+
+  rawTiming(): { requestTime: number; dnsStart: number; dnsEnd: number; connectStart: number; connectEnd: number; sslStart: number; sendStart: number; receiveHeadersEnd: number } | undefined {
+    return this.info.timing;
+  }
+  _hasExtra(): boolean { return this.extraHeaders !== null; }
+  _expectsExtra(): boolean { return this.hasExtraInfo; }
+  _setExtra(extra: Params): void {
+    this.extraHeaders = lowerKeys(extra.headers);
+    if (typeof extra.statusCode === "number") this.extraStatus = extra.statusCode;
+    this.extraArrived.resolve();
+  }
+  _settle(failure: string | null): void {
+    if (this.failure !== undefined) return;
+    this.failure = failure;
+    this.done.resolve(failure);
+  }
+
+  private async readBody(): Promise<Buffer> {
+    if (this.isRedirect) throw new Error(`${this.url()} answered with a redirect (${this.status()}), which has no body`);
+    const failure = await this.done.promise;
+    if (failure) throw new Error(`The body of ${this.url()} is unavailable: the request failed with ${failure}`);
+    try {
+      const result = await this.send<{ body: string; base64Encoded: boolean }>("Network.getResponseBody", { requestId: this.owner.id }, this.owner.sessionId);
+      return Buffer.from(result.body, result.base64Encoded ? "base64" : "utf8");
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new Error(`Chrome no longer has the body of ${this.url()} (${reason}). Read bodies inside the response handler, before the page navigates away.`);
+    }
+  }
+}
+
+export class WebSocket {
+  private closed = false;
+  private readonly listeners = new Map<string, Set<Listener>>();
+
+  constructor(private readonly address: string, private readonly log: Log) {}
+
+  url(): string { return this.address; }
+  isClosed(): boolean { return this.closed; }
+  on(event: string, listener: Listener): this {
+    if (!["framesent", "framereceived", "close", "socketerror"].includes(event)) throw new Error(`Unsupported websocket event: ${event}. Supported: framesent, framereceived, close, socketerror`);
+    let set = this.listeners.get(event);
+    if (!set) this.listeners.set(event, (set = new Set()));
+    set.add(listener);
+    return this;
+  }
+  once(event: string, listener: Listener): this {
+    const wrapper: Listener = (value) => {
+      this.off(event, wrapper);
+      return listener(value);
+    };
+    return this.on(event, wrapper);
+  }
+  off(event: string, listener: Listener): this {
+    this.listeners.get(event)?.delete(listener);
+    return this;
+  }
+  toJSON() { return { url: this.address, closed: this.closed }; }
+  [util.inspect.custom]() { return `WebSocket(${this.address}${this.closed ? " closed" : ""})`; }
+
+  _emit(event: string, value: unknown): void {
+    if (event === "close") this.closed = true;
+    for (const listener of Array.from(this.listeners.get(event) ?? [])) {
+      Promise.resolve().then(() => listener(value)).catch((error) => this.log(`[websocket ${event} handler failed: ${error instanceof Error ? error.message : String(error)}]`));
+    }
+  }
+}
+
+function pageError(details: Params): Error {
+  const description: string = details.exception?.description ?? (details.exception?.value !== undefined ? String(details.exception.value) : details.text ?? "Uncaught error");
+  const firstLine = description.split("\n")[0];
+  const match = firstLine.match(/^([A-Za-z_$][\w$]*): ([\s\S]*)$/);
+  const error = new Error(match ? match[2] : firstLine);
+  error.name = match ? match[1] : details.exception?.className ?? "Error";
+  error.stack = description;
+  return error;
+}
+
+export class Watcher {
+  consoleOn = false;
+  networkOn = false;
+  private liveSince = Infinity;
+  private enriching: Promise<void>[] = [];
+  private readonly messages: ConsoleMessage[] = [];
+  private readonly errors: Error[] = [];
+  private readonly seen = new Set<string>();
+  private readonly ownContexts = new Set<string>();
+  private readonly inflight = new Map<string, Request>();
+  private readonly recent = new Map<string, Request>();
+  private readonly pendingRequestExtra = new Map<string, Record<string, unknown>[]>();
+  private readonly pendingResponseExtra = new Map<string, Params[]>();
+  private readonly sockets = new Map<string, WebSocket>();
+
+  constructor(private readonly send: Send, private readonly emit: Emit, private readonly log: Log) {}
+
+  consoleMessages(): ConsoleMessage[] { return [...this.messages]; }
+  pageErrors(): Error[] { return [...this.errors]; }
+
+  async setConsole(on: boolean, sessions: (string | undefined)[]): Promise<void> {
+    if (on === this.consoleOn) return;
+    this.consoleOn = on;
+    if (!on) {
+      this.ownContexts.clear();
+      await Promise.all(sessions.map((sessionId) => this.disableConsole(sessionId)));
+      return;
+    }
+    this.liveSince = Date.now();
+    await Promise.all(sessions.map((sessionId) => this.enableConsole(sessionId)));
+    await Promise.all(this.enriching.splice(0));
+  }
+
+  async startNetwork(sessions: (string | undefined)[]): Promise<void> {
+    if (this.networkOn) return;
+    this.networkOn = true;
+    await Promise.all(sessions.map((sessionId) => this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch(() => undefined)));
+  }
+
+  attachSession(sessionId: string): void {
+    if (this.networkOn) void this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch(() => undefined);
+    if (this.consoleOn) void this.enableConsole(sessionId);
+  }
+
+  detachSession(sessionId: string): void {
+    for (const key of this.ownContexts) if (key.startsWith(`${sessionId}:`)) this.ownContexts.delete(key);
+    for (const [key, request] of this.inflight) {
+      if (request.sessionId !== sessionId) continue;
+      this.inflight.delete(key);
+      request._fail("net::ERR_ABORTED");
+    }
+  }
+
+  handle(method: string, params: Params, sessionId: string | undefined): boolean {
+    switch (method) {
+      case "Runtime.executionContextCreated":
+        if (params.context?.name === "__apart") this.ownContexts.add(`${sessionId ?? ""}:${params.context.id}`);
+        return true;
+      case "Runtime.executionContextDestroyed":
+        this.ownContexts.delete(`${sessionId ?? ""}:${params.executionContextId}`);
+        return true;
+      case "Runtime.executionContextsCleared":
+        for (const key of this.ownContexts) if (key.startsWith(`${sessionId ?? ""}:`)) this.ownContexts.delete(key);
+        return true;
+      case "Runtime.consoleAPICalled":
+        this.onConsole(params, sessionId);
+        return true;
+      case "Runtime.exceptionThrown":
+        this.onException(params, sessionId);
+        return true;
+      case "Log.entryAdded":
+        this.onLogEntry(params, sessionId);
+        return true;
+      case "Network.requestWillBeSent":
+        this.onRequest(params, sessionId);
+        return true;
+      case "Network.requestWillBeSentExtraInfo":
+        this.onRequestExtra(params, sessionId);
+        return true;
+      case "Network.responseReceived":
+        this.onResponse(params, sessionId);
+        return true;
+      case "Network.responseReceivedExtraInfo":
+        this.onResponseExtra(params, sessionId);
+        return true;
+      case "Network.requestServedFromCache":
+        this.inflight.get(this.key(params, sessionId))?._markCached();
+        return true;
+      case "Network.loadingFinished":
+        this.onFinished(params, sessionId);
+        return true;
+      case "Network.loadingFailed":
+        this.onFailed(params, sessionId);
+        return true;
+      case "Network.webSocketCreated":
+        this.onSocketCreated(params, sessionId);
+        return true;
+      case "Network.webSocketFrameSent":
+      case "Network.webSocketFrameReceived":
+        this.sockets.get(this.key(params, sessionId))?._emit(method === "Network.webSocketFrameSent" ? "framesent" : "framereceived", this.frame(params.response));
+        return true;
+      case "Network.webSocketFrameError":
+        this.sockets.get(this.key(params, sessionId))?._emit("socketerror", String(params.errorMessage ?? ""));
+        return true;
+      case "Network.webSocketClosed": {
+        const key = this.key(params, sessionId);
+        this.sockets.get(key)?._emit("close", undefined);
+        this.sockets.delete(key);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async enableConsole(sessionId: string | undefined): Promise<void> {
+    await Promise.all([this.send("Runtime.enable", {}, sessionId).catch(() => undefined), this.send("Log.enable", {}, sessionId).catch(() => undefined)]);
+  }
+
+  private async disableConsole(sessionId: string | undefined): Promise<void> {
+    await Promise.all([this.send("Runtime.disable", {}, sessionId).catch(() => undefined), this.send("Log.disable", {}, sessionId).catch(() => undefined)]);
+  }
+
+  private key(params: Params, sessionId: string | undefined): string {
+    return `${sessionId ?? ""}|${String(params.requestId)}`;
+  }
+
+  private remember(message: ConsoleMessage | null, error: Error | null, key: string, timestamp: number): boolean {
+    if (this.seen.has(key)) return false;
+    if (this.seen.size >= MAX_SEEN_KEYS) this.seen.clear();
+    this.seen.add(key);
+    const live = timestamp >= this.liveSince;
+    if (message) {
+      this.messages.push(message);
+      if (this.messages.length > MAX_BUFFERED) this.messages.shift();
+      if (live) this.emit("console", message);
+    }
+    if (error) {
+      this.errors.push(error);
+      if (this.errors.length > MAX_BUFFERED) this.errors.shift();
+      if (live) this.emit("pageerror", error);
+    }
+    return live;
+  }
+
+  private onConsole(params: Params, sessionId: string | undefined): void {
+    if (this.ownContexts.has(`${sessionId ?? ""}:${params.executionContextId}`)) return;
+    const args: RemoteObject[] = Array.isArray(params.args) ? params.args : [];
+    const timestamp = Number(params.timestamp ?? Date.now());
+    const message = new ConsoleMessage(String(params.type ?? "log"), formatConsole(args), args.map(plainValue), locationFrom(params.stackTrace?.callFrames), "console", timestamp);
+    const live = this.remember(message, null, `c|${sessionId ?? ""}|${params.executionContextId}|${params.timestamp}|${params.type}|${message.text().slice(0, 200)}`, timestamp);
+    if (!live && args.some((arg) => arg.objectId && !arg.preview)) this.enriching.push(this.enrich(message, args, sessionId));
+  }
+
+  private async enrich(message: ConsoleMessage, args: RemoteObject[], sessionId: string | undefined): Promise<void> {
+    const filled = await Promise.all(args.map(async (arg) => {
+      if (!arg.objectId || arg.preview) return arg;
+      const { result } = await this.send<{ result: { name: string; enumerable?: boolean; value?: RemoteObject }[] }>("Runtime.getProperties", { objectId: arg.objectId, ownProperties: true, generatePreview: true }, sessionId)
+        .catch(() => ({ result: [] as { name: string; enumerable?: boolean; value?: RemoteObject }[] }));
+      const properties = result.filter((entry) => entry.enumerable && entry.value).map((entry) => {
+        const value = entry.value as RemoteObject;
+        return { name: entry.name, type: value.type, subtype: value.subtype, value: "value" in value ? String(value.value) : value.unserializableValue ?? value.description, valuePreview: value.preview };
+      });
+      return { ...arg, preview: { type: arg.type, subtype: arg.subtype, description: arg.description, properties } };
+    }));
+    message._refresh(filled);
+  }
+
+  private onException(params: Params, sessionId: string | undefined): void {
+    const details: Params = params.exceptionDetails ?? {};
+    if (this.ownContexts.has(`${sessionId ?? ""}:${details.executionContextId}`)) return;
+    this.remember(null, pageError(details), `e|${sessionId ?? ""}|${details.exceptionId}|${params.timestamp}`, Number(params.timestamp ?? Date.now()));
+  }
+
+  private onLogEntry(params: Params, sessionId: string | undefined): void {
+    const entry: Params = params.entry ?? {};
+    const message = new ConsoleMessage(LOG_LEVELS[entry.level] ?? "log", String(entry.text ?? ""), [String(entry.text ?? "")], locationFrom(entry.stackTrace?.callFrames, { url: entry.url, lineNumber: entry.lineNumber }), String(entry.source ?? "other"), Number(entry.timestamp ?? Date.now()));
+    this.remember(message, null, `l|${sessionId ?? ""}|${entry.timestamp}|${entry.source}|${message.text().slice(0, 200)}`, message.timestamp());
+  }
+
+  private onRequest(params: Params, sessionId: string | undefined): void {
+    const key = this.key(params, sessionId);
+    const previous = this.inflight.get(key) ?? null;
+    if (previous && params.redirectResponse) {
+      const redirect = new Response(params.redirectResponse, previous, this.send, true, Boolean(params.redirectHasExtraInfo));
+      this.takeResponseExtra(key, redirect);
+      previous._respond(redirect);
+      this.emit("response", redirect);
+      previous._finish(Number(params.timestamp ?? 0));
+      this.emit("requestfinished", previous);
+    }
+    const request = new Request(params, sessionId, previous && params.redirectResponse ? previous : null);
+    const extra = this.pendingRequestExtra.get(key)?.shift();
+    if (extra) request._setExtra(extra);
+    this.inflight.set(key, request);
+    this.emit("request", request);
+  }
+
+  private chain(key: string): Request[] {
+    const hops: Request[] = [];
+    for (let hop = this.inflight.get(key) ?? this.recent.get(key) ?? null; hop; hop = hop.redirectedFrom()) hops.unshift(hop);
+    return hops;
+  }
+
+  private onRequestExtra(params: Params, sessionId: string | undefined): void {
+    const key = this.key(params, sessionId);
+    const request = this.chain(key).find((hop) => !hop._hasExtra());
+    if (request) request._setExtra(params.headers ?? {});
+    else this.queue(this.pendingRequestExtra, key, params.headers ?? {});
+  }
+
+  private onResponse(params: Params, sessionId: string | undefined): void {
+    const key = this.key(params, sessionId);
+    const request = this.inflight.get(key);
+    if (!request) return;
+    const response = new Response(params.response ?? {}, request, this.send, false, Boolean(params.hasExtraInfo));
+    this.takeResponseExtra(key, response);
+    request._respond(response);
+    this.emit("response", response);
+  }
+
+  private onResponseExtra(params: Params, sessionId: string | undefined): void {
+    const key = this.key(params, sessionId);
+    const response = this.chain(key).map((hop) => hop._response()).find((hop) => hop && !hop._hasExtra());
+    if (response) response._setExtra(params);
+    else this.queue(this.pendingResponseExtra, key, params);
+  }
+
+  private takeResponseExtra(key: string, response: Response): void {
+    const extra = this.pendingResponseExtra.get(key)?.shift();
+    if (extra) response._setExtra(extra);
+  }
+
+  private onFinished(params: Params, sessionId: string | undefined): void {
+    const key = this.key(params, sessionId);
+    const request = this.inflight.get(key);
+    if (!request) return;
+    this.forget(key);
+    request._finish(Number(params.timestamp ?? 0));
+    this.emit("requestfinished", request);
+  }
+
+  private onFailed(params: Params, sessionId: string | undefined): void {
+    const key = this.key(params, sessionId);
+    const request = this.inflight.get(key);
+    if (!request) return;
+    this.forget(key);
+    request._fail(String(params.errorText || (params.canceled ? "net::ERR_ABORTED" : "net::ERR_FAILED")));
+    this.emit("requestfailed", request);
+  }
+
+  private forget(key: string): void {
+    const request = this.inflight.get(key);
+    if (request) {
+      this.recent.delete(key);
+      this.recent.set(key, request);
+      if (this.recent.size > MAX_RECENT_REQUESTS) this.recent.delete(this.recent.keys().next().value as string);
+    }
+    this.inflight.delete(key);
+    this.pendingRequestExtra.delete(key);
+    this.pendingResponseExtra.delete(key);
+  }
+
+  private queue<T>(map: Map<string, T[]>, key: string, value: T): void {
+    const list = map.get(key) ?? [];
+    list.push(value);
+    if (list.length > 20) list.shift();
+    map.set(key, list);
+    if (map.size > MAX_PENDING_KEYS) map.delete(map.keys().next().value as string);
+  }
+
+  private onSocketCreated(params: Params, sessionId: string | undefined): void {
+    const socket = new WebSocket(String(params.url ?? ""), this.log);
+    this.sockets.set(this.key(params, sessionId), socket);
+    this.emit("websocket", socket);
+  }
+
+  private frame(response: Params | undefined): { opcode: number; payload: string | Buffer } {
+    const opcode = Number(response?.opcode ?? 1);
+    const data = String(response?.payloadData ?? "");
+    return { opcode, payload: opcode === 2 ? Buffer.from(data, "base64") : data };
+  }
+}

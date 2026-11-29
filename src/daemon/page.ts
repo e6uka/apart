@@ -8,6 +8,7 @@ import type { CompletedDownload } from "../shared/protocol";
 import { diffTrees } from "./diff";
 import { keyDescriptor } from "./keys";
 import { RunControl } from "./control";
+import { CONSOLE_EVENTS, NETWORK_ENABLE_PARAMS, NETWORK_EVENTS, requestMatcher, Watcher, type ConsoleMessage, type Request as NetworkRequest, type Response as NetworkResponse, type WatchEvent } from "./watch";
 
 export type Ownership = "owned" | "borrowed";
 export interface SnapshotOptions { interactive?: boolean; maxTextLength?: number; maxEntries?: number }
@@ -37,7 +38,7 @@ type RemoteObject = { type: string; subtype?: string; objectId?: string; value?:
 type EvalResult = { result: RemoteObject; exceptionDetails?: { text: string; exception?: RemoteObject } };
 type CdpParams = Record<string, unknown>;
 type WaitState = "attached" | "detached" | "visible" | "hidden";
-type PageEvent = "dialog" | "download";
+type PageEvent = "dialog" | "download" | WatchEvent;
 type Listener = (value: any) => unknown;
 type DownloadMode = "direct" | "relay" | null;
 export interface FrameContext { frameId: string; sessionId?: string }
@@ -53,7 +54,7 @@ const PAPER_SIZES: Record<string, [number, number]> = {
   a0: [33.1, 46.8], a1: [23.4, 33.1], a2: [16.54, 23.4], a3: [11.7, 16.54], a4: [8.27, 11.7], a5: [5.83, 8.27], a6: [4.13, 5.83],
 };
 const UNFILLABLE_INPUTS = ["checkbox", "radio", "file", "button", "submit", "reset", "image"];
-const PAGE_EVENTS: PageEvent[] = ["dialog", "download"];
+const PAGE_EVENTS: PageEvent[] = ["dialog", "download", ...CONSOLE_EVENTS, ...NETWORK_EVENTS];
 const HIT_TEST = `function(px, py) {
   const rect = this.getBoundingClientRect();
   const x = px == null ? rect.left + rect.width / 2 : rect.left + px;
@@ -300,6 +301,9 @@ export class Page {
   private downloadStaging: string | null = null;
   private downloads = new Map<string, { settle: (source: string | Error) => void }>();
   private lastTree: string | null = null;
+  private readonly watch: Watcher;
+  private watchReady: Promise<void> = Promise.resolve();
+  private consoleReaders = 0;
   private loadWaiters = new Map<() => void, (error: Error) => void>();
   private detached = false;
   private readonly unsubscribe: () => void;
@@ -317,6 +321,7 @@ export class Page {
   ) {
     this.targetId = String(tabId);
     this.currentUrl = initialUrl;
+    this.watch = new Watcher((method, params, sessionId) => this.send(method, params, sessionId), (event, value) => void this.emitEvent(event, value), log);
     this.unsubscribe = bridge.onTab(tabId, (event) => this.onEvent(event));
     this.keyboard = { press: (key) => this.pressKey(key), type: (text) => this.insertText(text) };
     this.mouse = {
@@ -343,6 +348,7 @@ export class Page {
 
   on(event: PageEvent, listener: Listener): this {
     this.listenersFor(event).add(listener);
+    this.syncWatch();
     return this;
   }
 
@@ -356,6 +362,7 @@ export class Page {
 
   off(event: PageEvent, listener: Listener): this {
     this.listenersFor(event).delete(listener);
+    this.syncWatch();
     return this;
   }
 
@@ -383,6 +390,24 @@ export class Page {
 
   waitForDownload(options: { timeout?: number } = {}): Promise<Download> {
     return this.waitForEvent("download", options);
+  }
+
+  waitForRequest(match: string | RegExp | ((request: NetworkRequest) => unknown), options: { timeout?: number } = {}): Promise<NetworkRequest> {
+    return this.waitForEvent("request", { timeout: options.timeout, predicate: requestMatcher(match) });
+  }
+
+  waitForResponse(match: string | RegExp | ((response: NetworkResponse) => unknown), options: { timeout?: number } = {}): Promise<NetworkResponse> {
+    return this.waitForEvent("response", { timeout: options.timeout, predicate: requestMatcher(match) });
+  }
+
+  async consoleMessages(): Promise<ConsoleMessage[]> {
+    await this.readConsole();
+    return this.watch.consoleMessages();
+  }
+
+  async pageErrors(): Promise<Error[]> {
+    await this.readConsole();
+    return this.watch.pageErrors();
   }
 
   async frames(): Promise<{ ref: string; name: string; url: string }[]> {
@@ -502,9 +527,34 @@ export class Page {
   }
 
   private async applyOffline(sessionId: string | undefined): Promise<void> {
-    if (this.offline) await this.send("Network.enable", {}, sessionId);
+    if (this.offline) await this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId);
     await this.send("Network.emulateNetworkConditions", { offline: this.offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, sessionId);
-    if (!this.offline) await this.send("Network.disable", {}, sessionId);
+    if (!this.offline && !this.watch.networkOn) await this.send("Network.disable", {}, sessionId);
+  }
+
+  private watchSessions(): (string | undefined)[] {
+    return [undefined, ...this.childSessions.keys(), ...this.workerSessions];
+  }
+
+  private syncWatch(): void {
+    if (this.detached || this.closing) return;
+    const count = (events: WatchEvent[]) => events.reduce((total, event) => total + (this.listeners.get(event)?.size ?? 0), 0);
+    const steps: Promise<void>[] = [];
+    const wantConsole = count(CONSOLE_EVENTS) > 0 || this.consoleReaders > 0;
+    if (wantConsole !== this.watch.consoleOn) steps.push(this.watch.setConsole(wantConsole, this.watchSessions()));
+    if (count(NETWORK_EVENTS) > 0 && !this.watch.networkOn) steps.push(this.watch.startNetwork(this.watchSessions()));
+    if (steps.length) this.watchReady = Promise.all([this.watchReady, ...steps]).then(() => undefined);
+  }
+
+  private async readConsole(): Promise<void> {
+    this.consoleReaders += 1;
+    this.syncWatch();
+    try {
+      await this.watchReady;
+    } finally {
+      this.consoleReaders -= 1;
+      this.syncWatch();
+    }
   }
 
   async bringToFront(): Promise<void> {
@@ -1200,6 +1250,7 @@ export class Page {
     if (type === "worker") {
       this.workerSessions.add(sessionId);
       if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
+      this.watch.attachSession(sessionId);
       return;
     }
     if (type !== "iframe") return;
@@ -1209,11 +1260,13 @@ export class Page {
     void this.send("Page.enable", {}, sessionId).catch(() => undefined);
     void this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => undefined);
     if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
+    this.watch.attachSession(sessionId);
   }
 
   private onChildDetached(sessionId: string): void {
     this.childSessions.delete(sessionId);
     this.workerSessions.delete(sessionId);
+    this.watch.detachSession(sessionId);
     for (const frame of Array.from(this.frameMap.values())) {
       if (frame.sessionId !== sessionId) continue;
       this.worlds.delete(frame.id);
@@ -1223,6 +1276,7 @@ export class Page {
 
   private onEvent(event: TabEvent): void {
     const params = (event.params ?? {}) as Record<string, any>;
+    if (this.watch.handle(event.method, params, event.sessionId)) return;
     if (event.sessionId) {
       switch (event.method) {
         case "Target.attachedToTarget":

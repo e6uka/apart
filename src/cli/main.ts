@@ -125,6 +125,10 @@ Script globals
   page.pdf({ path, format }), page.locator(sel) / getByRole / getByLabel / getByText, page.evaluate(fn),
   page.frameLocator(sel), page.frames(), page.setInputFiles(sel, files), page.on("dialog", fn),
   page.waitForEvent("download") -> { path(), saveAs(p) }, page._sendToTarget(method, params),
+  page.consoleMessages(), page.pageErrors(), page.on("console" | "pageerror", fn),
+  page.waitForResponse(urlOrFn) -> { status(), headers(), allHeaders(), json(), text(), request() },
+  page.waitForRequest(urlOrFn) -> { method(), postData(), postDataJSON() },
+  page.on("request" | "response" | "requestfinished" | "requestfailed" | "websocket", fn),
   fetch(url) (with the page's cookies), fs, path, pwd, Buffer, sleep(ms), console.log(...)
   Relative file paths resolve inside the run directory printed by console.log(pwd).
 
