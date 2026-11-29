@@ -57,6 +57,12 @@ describe("config", () => {
     expect(await readConfig(file)).toEqual({ defaultBrowser: "headless", keepTabs: false, overlay: false, saved: true });
   });
 
+  it("keeps every change when settings are saved at the same time", async () => {
+    const file = path.join(mkdtempSync(path.join(os.tmpdir(), "apart-config-")), "config.json");
+    await Promise.all([writeConfig({ keepTabs: false }, file), writeConfig({ overlay: false }, file), writeConfig({ defaultBrowser: "arc" }, file)]);
+    expect(await readConfig(file)).toEqual({ defaultBrowser: "arc", keepTabs: false, overlay: false, saved: true });
+  });
+
   it("shows the overlay for config files saved before it existed", async () => {
     const file = path.join(mkdtempSync(path.join(os.tmpdir(), "apart-config-")), "config.json");
     writeFileSync(file, JSON.stringify({ defaultBrowser: "arc", keepTabs: false }));
