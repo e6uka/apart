@@ -10,10 +10,12 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         node: [22, 24]
     steps:
       - uses: actions/checkout@v7
@@ -23,3 +25,32 @@ jobs:
           cache: yarn
       - run: yarn install --frozen-lockfile
       - run: yarn test
+
+  headless-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: yarn
+      - run: yarn install --frozen-lockfile
+      - run: yarn build
+      - name: Run the headless Chrome tests
+        env:
+          APART_E2E: "1"
+        run: yarn vitest run --maxWorkers=2 test/headless.test.ts test/features.test.ts test/offline.test.ts
+      - name: Run a script through the CLI, daemon and named pipe
+        shell: bash
+        env:
+          APART_HOME: ${{ runner.temp }}/apart-home
+        run: |
+          out=$(node dist/apart.js repl --headless 'const pg = await openTab("about:blank"); console.log("sum=" + await pg.evaluate(() => 1 + 2));')
+          echo "$out"
+          grep -q "^sum=3$" <<< "$out"
+          grep -q "^\[ok" <<< "$out"
+          test -f "$APART_HOME/daemon.pipe"
+          node dist/apart.js doctor || true
+          node dist/apart.js daemon stop
+          test ! -f "$APART_HOME/daemon.pipe"

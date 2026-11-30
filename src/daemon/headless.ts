@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { BrowserBackend, TabEvent } from "./backend";
+import { windowsInstallPaths } from "../shared/browsers";
 import type { ExtRequestMethod, TabInfo } from "../shared/protocol";
 
 const REQUEST_TIMEOUT_MS = 60000;
@@ -46,6 +47,16 @@ function linuxCandidates(env: NodeJS.ProcessEnv): string[] {
   return dirs.flatMap((dir) => names.map((name) => path.join(dir, name)));
 }
 
+export function windowsCandidates(env: NodeJS.ProcessEnv): string[] {
+  const apps = [
+    ["Google", "Chrome", "Application", "chrome.exe"],
+    ["Chromium", "Application", "chrome.exe"],
+    ["Google", "Chrome SxS", "Application", "chrome.exe"],
+    ["Microsoft", "Edge", "Application", "msedge.exe"],
+  ];
+  return apps.flatMap((parts) => windowsInstallPaths(env, parts));
+}
+
 export function findChrome(env: NodeJS.ProcessEnv = process.env): string | null {
   if (env.APART_CHROME) return existsSync(env.APART_CHROME) ? env.APART_CHROME : null;
   const candidates = process.platform === "darwin"
@@ -55,7 +66,7 @@ export function findChrome(env: NodeJS.ProcessEnv = process.env): string | null 
       "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
       path.join(os.homedir(), "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
     ]
-    : process.platform === "linux" ? linuxCandidates(env) : [];
+    : process.platform === "linux" ? linuxCandidates(env) : process.platform === "win32" ? windowsCandidates(env) : [];
   return candidates.find((candidate) => existsSync(candidate)) ?? null;
 }
 
@@ -240,7 +251,7 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
       "--hide-scrollbars",
       "--mute-audio",
       "about:blank",
-    ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
+    ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"], windowsHide: true });
     const input = child.stdio[3] as Writable;
     const output = child.stdio[4] as Readable;
     child.stderr?.setEncoding("utf8");

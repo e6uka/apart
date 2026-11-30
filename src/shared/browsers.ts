@@ -63,3 +63,8 @@ export function nameFromBrands(brands: readonly string[] | undefined): string {
   for (const [pattern, name] of BRAND_NAMES) if ((brands ?? []).some((brand) => pattern.test(brand))) return name;
   return "chrome";
 }
+
+export function windowsInstallPaths(env: Record<string, string | undefined>, parts: string[]): string[] {
+  const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter((root): root is string => Boolean(root));
+  return roots.map((root) => [root.replace(/[\\/]+$/, ""), ...parts].join("\\"));
+}

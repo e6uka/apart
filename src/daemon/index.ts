@@ -10,7 +10,7 @@ import { runScript } from "./runner";
 import { browserLabel } from "../shared/browsers";
 import { isBrowser, isHeadless, readConfig, writeConfig } from "../shared/config";
 import { refreshUpdateCheck } from "../shared/update";
-import { APART_HOME, HEADLESS_PROFILE_DIR, HISTORY_PATH, LOG_DIR, PID_PATH, RUNS_DIR, SOCKET_DIR, SOCKET_PATH } from "../shared/paths";
+import { APART_HOME, HEADLESS_PROFILE_DIR, HISTORY_PATH, IS_WINDOWS, LOG_DIR, PID_PATH, PIPE_RECORD_PATH, RUNS_DIR, SOCKET_DIR, SOCKET_PATH, daemonEndpoint, newPipeName, parsePipeRecord } from "../shared/paths";
 import { allowedExtensionOrigins, cleanAgent, STORE_URL, cleanPid, type CliMessage, type CliRequest, type DaemonStatus, type ExtHello, type RunRecord } from "../shared/protocol";
 
 const EXTENSION_WAIT_MS = 20000;
@@ -23,9 +23,11 @@ function log(message: string): void {
   process.stdout.write(`${new Date().toISOString()} ${message}\n`);
 }
 
-function socketIsLive(): Promise<boolean> {
+async function socketIsLive(): Promise<boolean> {
+  const endpoint = await daemonEndpoint();
+  if (!endpoint) return false;
   return new Promise((resolve) => {
-    const client = net.connect(SOCKET_PATH);
+    const client = net.connect(endpoint);
     client.once("connect", () => {
       client.end();
       resolve(true);
@@ -41,12 +43,28 @@ async function pruneRuns(): Promise<void> {
 }
 
 async function prepareSocketDir(): Promise<void> {
+  if (IS_WINDOWS) return;
   await fs.mkdir(SOCKET_DIR, { recursive: true, mode: 0o700 });
   const info = await fs.lstat(SOCKET_DIR);
   const uid = process.getuid?.();
   if (!info.isDirectory() || (uid !== undefined && info.uid !== uid) || (info.mode & 0o077) !== 0) {
     throw new Error(`${SOCKET_DIR} must be a directory owned by you with mode 0700`);
   }
+}
+
+async function writePrivate(file: string, text: string): Promise<void> {
+  const temp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(temp, text, { mode: 0o600 });
+  await fs.rename(temp, file);
+}
+
+async function removeEndpoint(endpoint: string): Promise<void> {
+  if (!IS_WINDOWS) {
+    await fs.rm(endpoint, { force: true });
+    return;
+  }
+  const record = parsePipeRecord(await fs.readFile(PIPE_RECORD_PATH, "utf8").catch(() => ""));
+  if (record?.pipe === endpoint) await fs.rm(PIPE_RECORD_PATH, { force: true });
 }
 
 function write(socket: net.Socket, message: CliMessage): void {
@@ -58,13 +76,14 @@ export async function runDaemon(options: { port: number; version: string; checkU
   await fs.mkdir(APART_HOME, { recursive: true, mode: 0o700 });
   await fs.mkdir(LOG_DIR, { recursive: true });
   await fs.mkdir(RUNS_DIR, { recursive: true });
-  await fs.chmod(APART_HOME, 0o700);
+  if (!IS_WINDOWS) await fs.chmod(APART_HOME, 0o700);
   await prepareSocketDir();
   if (await socketIsLive()) {
     log("another daemon already owns the socket; exiting");
     return;
   }
-  await fs.rm(SOCKET_PATH, { force: true });
+  const endpoint = IS_WINDOWS ? newPipeName() : SOCKET_PATH;
+  if (!IS_WINDOWS) await fs.rm(SOCKET_PATH, { force: true });
 
   process.on("unhandledRejection", (reason) => log(`unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`));
   process.on("uncaughtException", (error) => log(`uncaught exception: ${error.stack ?? error.message}`));
@@ -224,7 +243,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
     bridge.close();
     await headless.close().catch(() => undefined);
     server.close();
-    await fs.rm(SOCKET_PATH, { force: true });
+    await removeEndpoint(endpoint);
     await fs.rm(PID_PATH, { force: true });
     process.exit(0);
   };
@@ -286,11 +305,12 @@ export async function runDaemon(options: { port: number; version: string; checkU
 
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
-    server.listen(SOCKET_PATH, () => resolve());
+    server.listen(endpoint, () => resolve());
   });
-  await fs.chmod(SOCKET_PATH, 0o600);
+  if (IS_WINDOWS) await writePrivate(PIPE_RECORD_PATH, JSON.stringify({ pipe: endpoint, pid: process.pid }));
+  else await fs.chmod(SOCKET_PATH, 0o600);
   await fs.writeFile(PID_PATH, String(process.pid));
-  log(`accepting CLI connections on ${SOCKET_PATH}`);
+  log(`accepting CLI connections on ${endpoint}`);
 
   process.on("exit", () => headless.kill());
   process.on("SIGTERM", () => void shutdown());

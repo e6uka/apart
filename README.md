@@ -79,7 +79,7 @@ To drive tabs without any of this, turn it off with `apart config overlay off` o
 
 ## Requirements
 
-- macOS or Linux, Node.js 22 or newer
+- macOS, Linux or Windows 10/11, Node.js 22 or newer
 - Google Chrome, Arc, Dia, Brave, Edge or another Chromium-based browser (Chromium 125 or newer)
 
 ## Install
@@ -99,7 +99,7 @@ To drive tabs without any of this, turn it off with `apart config overlay off` o
    apart doctor
    ```
 
-The npm package is called `apart-browser`, and the command it installs is `apart`. `apart setup` asks which browser runs should use by default (pass `--browser <name>` to skip the question), opens the store page in that browser on macOS if the extension is not there yet (`--no-open` skips that), and waits until the browser connects (Ctrl+C skips the wait).
+The npm package is called `apart-browser`, and the command it installs is `apart`. `apart setup` asks which browser runs should use by default (pass `--browser <name>` to skip the question), opens the store page in that browser on macOS and Windows if the extension is not there yet (`--no-open` skips that), and waits until the browser connects (Ctrl+C skips the wait).
 
 The store updates the extension on its own, and a new version can take a few days to pass review, so for a while after a release the extension and the command line tool may be a version apart. `apart doctor` says which side to update: `apart update` when the extension is newer, or nothing when the store update is still on its way (**Update** in `chrome://extensions`, with Developer mode on, fetches it sooner).
 
@@ -311,8 +311,9 @@ pg.on("response", async (res) => {
 
 apart assumes the person, or agent, writing scripts is trusted, and that web pages are not.
 
-- **Network.** Only loopback. The daemon binds `127.0.0.1:27170` for the extension and a Unix socket (mode 0600, in a 0700 directory) for the CLI. Nothing is reachable from other machines.
+- **Network.** Only loopback. The daemon binds `127.0.0.1:27170` for the extension and a Unix socket (mode 0600, in a 0700 directory) for the CLI. On Windows the CLI uses a named pipe instead (see below). Nothing is reachable from other machines.
 - **Who can run scripts.** Only processes running as your user, because only they can open the socket.
+- **Windows.** Named pipes are visible to every user on the machine, so the daemon picks a random pipe name each time it starts and writes it, with its process ID, to `~\.apart\daemon.pipe`, which only you can read. Windows gives other users read-only access to the pipe, which is not enough to send a script, and the daemon fails to start rather than share a pipe name someone else already created. The CLI ignores the file once the daemon that wrote it has exited.
 - **The extension link.** The daemon accepts the extension only when the WebSocket `Origin` is the pinned extension ID (`chrome-extension://omkiljjaphabkenjdljjaopfdfadjgab`). Web pages cannot set that header. A local process running as you can, and could take the extension's place to see which URLs scripts open and feed back fake results. It cannot reach your real tabs that way. Anything running as you can already read your Chrome profile, so this adds no new access, but it is the weakest link and is worth hardening (for example with Chrome native messaging) if apart grows.
 - **Tabs.** Scripts drive only tabs they opened or were explicitly given with `attachBrowserTab`. Opened tabs stay open when the script ends (closed with `keep-tabs` off); tabs a script is still using close when the daemon disconnects.
 - **Headless.** The headless browser uses its own profile, never yours, and is controlled over a pipe to the daemon, so no debugging port is opened. Cookies set during headless runs stay in `~/.apart/headless-profile` between runs; delete that folder to sign out of everything there.
@@ -329,6 +330,7 @@ apart assumes the person, or agent, writing scripts is trusted, and that web pag
 - Watching the console turns on Chrome's Runtime domain while a console listener exists or `consoleMessages()` is running. A few anti-bot scripts can tell that DevTools is open from that, so leave the console alone on sites that block automation. Network watching is not known to be visible to pages.
 - Network and console watching cover the page, its frames and its dedicated workers, not service workers. A cross-site frame is watched from the moment apart attaches to it, so its first requests can be missed.
 - `setOffline` is not applied to service workers, so requests a service worker makes itself may still reach the network while the tab is offline.
+- On Windows, apart names a connected browser from the brand it reports, so a browser that reports itself as Chrome (Arc, for example) is named `chrome`; give it its own name in the extension's Settings. gstack's skills don't run on Windows, so `apart setup --gstack` does nothing there. Headless runs use Chrome, Chromium or, failing those, Edge.
 - Uploads fill file inputs directly. A site that opens a file picker without a file input (some drag-and-drop widgets) cannot be given a file yet.
 
 ## Development
