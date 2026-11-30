@@ -11,7 +11,7 @@ function tempRoot(): string {
 describe("resolveInside", () => {
   it("accepts relative and absolute paths inside the root", () => {
     const root = tempRoot();
-    const real = realpathSync(root);
+    const real = realpathSync.native(root);
     expect(resolveInside(root, "shot.png")).toBe(path.join(real, "shot.png"));
     expect(resolveInside(root, path.join(root, "a", "b.txt"))).toBe(path.join(real, "a", "b.txt"));
     expect(resolveInside(root, path.join(real, "c.txt"))).toBe(path.join(real, "c.txt"));
@@ -36,7 +36,7 @@ describe("resolveInside", () => {
     const root = tempRoot();
     mkdirSync(path.join(root, "real"));
     symlinkSync(path.join(root, "real"), path.join(root, "alias"));
-    expect(resolveInside(root, "alias/file.txt")).toBe(path.join(realpathSync(root), "real", "file.txt"));
+    expect(resolveInside(root, "alias/file.txt")).toBe(path.join(realpathSync.native(root), "real", "file.txt"));
   });
 });
 

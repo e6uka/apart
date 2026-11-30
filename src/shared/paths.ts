@@ -18,14 +18,14 @@ export const HISTORY_PATH = path.join(APART_HOME, "history.json");
 export const HEADLESS_PROFILE_DIR = path.join(APART_HOME, "headless-profile");
 
 export function unixSocketPath(home: string, uid: number | string = process.getuid?.() ?? "user"): string {
-  const preferred = path.join(home, "daemon.sock");
+  const preferred = path.posix.join(home, "daemon.sock");
   if (Buffer.byteLength(preferred) <= MAX_SOCKET_PATH_BYTES) return preferred;
   const digest = createHash("sha256").update(home).digest("hex").slice(0, 16);
-  return path.join("/tmp", `apart-${uid}`, `${digest}.sock`);
+  return path.posix.join("/tmp", `apart-${uid}`, `${digest}.sock`);
 }
 
 export const SOCKET_PATH = unixSocketPath(APART_HOME);
-export const SOCKET_DIR = path.dirname(SOCKET_PATH);
+export const SOCKET_DIR = path.posix.dirname(SOCKET_PATH);
 
 export function newPipeName(random: string = randomBytes(16).toString("hex")): string {
   return `\\\\.\\pipe\\apart-${random}`;

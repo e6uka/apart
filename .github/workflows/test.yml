@@ -37,6 +37,12 @@ jobs:
           cache: yarn
       - run: yarn install --frozen-lockfile
       - run: yarn build
+      - name: Install Chrome for Testing, which still loads unpacked extensions
+        shell: bash
+        run: |
+          out=$(npx -y @puppeteer/browsers@2 install chrome@stable --path "$RUNNER_TEMP/cft")
+          echo "$out"
+          echo "CHROME_PATH=${out#* }" >> "$GITHUB_ENV"
       - name: Run the headless Chrome tests
         env:
           APART_E2E: "1"
