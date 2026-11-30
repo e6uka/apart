@@ -36,12 +36,12 @@ export class ExtensionNotConnectedError extends Error {
 
 function run(command: string, args: string[]): Promise<string> {
   return new Promise((resolve) => {
-    execFile(command, args, { timeout: IDENTIFY_TIMEOUT_MS }, (_error, stdout) => resolve(String(stdout ?? "")));
+    execFile(command, args, { timeout: IDENTIFY_TIMEOUT_MS, windowsHide: true }, (_error, stdout) => resolve(String(stdout ?? "")));
   });
 }
 
 export async function identifyPeer(remotePort: number | undefined): Promise<string | null> {
-  if (!remotePort) return null;
+  if (!remotePort || process.platform === "win32") return null;
   const listing = await run("lsof", ["-nP", `-iTCP:${remotePort}`, "-sTCP:ESTABLISHED", "-Fp"]);
   const pids = listing.split("\n").filter((line) => line.startsWith("p")).map((line) => Number(line.slice(1))).filter((pid) => pid && pid !== process.pid);
   for (const pid of pids) {

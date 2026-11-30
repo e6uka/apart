@@ -9,16 +9,20 @@ export class PathEscapesRunDirError extends Error {
   }
 }
 
-function isInside(root: string, candidate: string): boolean {
-  return candidate === root || candidate.startsWith(root + path.sep);
+const CASE_INSENSITIVE = process.platform === "win32";
+
+export function isInside(root: string, candidate: string, sep = path.sep, ignoreCase = CASE_INSENSITIVE): boolean {
+  const base = ignoreCase ? root.toLowerCase() : root;
+  const target = ignoreCase ? candidate.toLowerCase() : candidate;
+  return target === base || target.startsWith(base.endsWith(sep) ? base : base + sep);
 }
 
 export function resolveInside(root: string, requested: string): string {
-  const realRoot = realpathSync(root);
+  const realRoot = realpathSync.native(root);
   const resolved = path.resolve(root, requested);
   let probe = resolved;
   while (!existsSync(probe)) probe = path.dirname(probe);
-  const real = path.join(realpathSync(probe), path.relative(probe, resolved));
+  const real = path.join(realpathSync.native(probe), path.relative(probe, resolved));
   if (!isInside(realRoot, real)) throw new PathEscapesRunDirError(requested);
   return real;
 }

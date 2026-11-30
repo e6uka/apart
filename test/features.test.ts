@@ -100,7 +100,7 @@ const SCRIPT = (url: string) => `
 
   const [download] = await Promise.all([pg.waitForEvent("download"), pg.click("#dl")]);
   const saved = await download.path();
-  console.log("DOWNLOAD=" + download.suggestedFilename() + " " + path.relative(pwd, saved) + " " + JSON.stringify(await fs.readFile(saved, "utf8")));
+  console.log("DOWNLOAD=" + download.suggestedFilename() + " " + path.relative(pwd, saved).split(path.sep).join("/") + " " + JSON.stringify(await fs.readFile(saved, "utf8")));
 
   await pg.evaluate(() => { const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["hello"])); a.download = "hello.txt"; a.id = "blob"; a.textContent = "Blob"; document.body.prepend(a); });
   const [blob] = await Promise.all([pg.waitForEvent("download"), pg.click("#blob")]);

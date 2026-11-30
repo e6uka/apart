@@ -6,6 +6,7 @@ import { createConfinedFs, resolveInside } from "./confined-fs";
 import { RunControl } from "./control";
 import { Page, type Ownership } from "./page";
 import { MAX_URLS_PER_RUN, sanitizeUrl, type TabInfo } from "../shared/protocol";
+import { processAlive } from "../shared/paths";
 
 export interface RunOptions {
   code: string;
@@ -54,15 +55,6 @@ function isErrorLike(value: unknown): value is { name: string; message: string }
 
 function toTab(info: TabInfo): BrowserTab {
   return { targetId: String(info.tabId), url: info.url, title: info.title, active: info.active, ...(info.agent ? { agent: info.agent } : {}) };
-}
-
-export function processAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
-  }
 }
 
 function formatValue(value: unknown): string {

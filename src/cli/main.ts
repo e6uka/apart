@@ -7,9 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome } from "../daemon/headless";
-import { browserLabel, HEADLESS } from "../shared/browsers";
+import { browserLabel, HEADLESS, windowsInstallPaths } from "../shared/browsers";
 import { isBrowser, readConfig, writeConfig } from "../shared/config";
-import { APART_HOME, HEADLESS_PROFILE_DIR, LOG_DIR, SOCKET_PATH } from "../shared/paths";
+import { APART_HOME, HEADLESS_PROFILE_DIR, IS_WINDOWS, LOG_DIR, daemonEndpoint } from "../shared/paths";
 import { createStyle, extensionsPage, formatUptime, MARK, tilde, type Style } from "./style";
 import { DEFAULT_PORT, STORE_URL, cleanAgent, cleanPid, type CliMessage, type CliRequest, type DaemonStatus } from "../shared/protocol";
 import { PACKAGE_NAME, UPDATE_CHECK_INTERVAL_MS, fetchLatestVersion, installerFor, readUpdateCheck, refreshUpdateCheck, updateChecksOff, writeUpdateCheck, type UpdateCheck } from "../shared/update";
@@ -157,9 +157,11 @@ function parseFlags(args: string[]): { positional: string[]; flags: Map<string, 
   return { positional, flags };
 }
 
-function connectSocket(): Promise<net.Socket> {
+async function connectSocket(): Promise<net.Socket> {
+  const endpoint = await daemonEndpoint();
+  if (!endpoint) throw new Error("the daemon is not running");
   return new Promise((resolve, reject) => {
-    const socket = net.connect(SOCKET_PATH);
+    const socket = net.connect(endpoint);
     socket.once("connect", () => resolve(socket));
     socket.once("error", reject);
   });
@@ -220,9 +222,17 @@ function extensionAdvice(item: { name: string; version: string; store?: boolean 
 }
 
 async function openInBrowser(browser: string, url: string): Promise<boolean> {
-  if (process.platform !== "darwin") return false;
-  const app = MAC_APPS.find(([name]) => name === browser)?.[1];
-  if (!app || !existsSync(app)) return false;
+  const app = installedBrowsers().find(([name]) => name === browser)?.[1];
+  if (!app) return false;
+  if (IS_WINDOWS) {
+    return new Promise((resolve) => {
+      const child = spawn(app, [url], { stdio: "ignore", detached: true });
+      child.once("spawn", () => {
+        child.unref();
+        resolve(true);
+      }).once("error", () => resolve(false));
+    });
+  }
   return new Promise((resolve) => {
     spawn("open", ["-a", app, url], { stdio: "ignore" }).once("exit", (code) => resolve(code === 0)).once("error", () => resolve(false));
   });
@@ -233,6 +243,7 @@ async function spawnDaemon(port: number): Promise<void> {
   const logFile = openSync(path.join(LOG_DIR, "daemon.log"), "a");
   const child = spawn(process.execPath, [SCRIPT_PATH, "daemon", "run", "--port", String(port)], {
     detached: true,
+    windowsHide: true,
     stdio: ["ignore", logFile, logFile],
     env: process.env,
   });
@@ -638,8 +649,9 @@ async function commandDoctor(flags: Map<string, string | true>): Promise<number>
   if (headlessChrome) browsers.checks.push({ status: "ok", label: "Headless", detail: `${headlessName(headlessChrome)}, profile ${tilde(HEADLESS_PROFILE_DIR)}` });
   else browsers.checks.push({ status: config.defaultBrowser === HEADLESS ? "problem" : "info", label: "Headless", detail: "no Chrome found", fix: findChromeFix });
 
-  const gstackTarget = await fs.realpath(GSTACK_LINK).catch(() => null);
-  if (gstackTarget === self) optional.checks.push({ status: "ok", label: "gstack", detail: `linked at ${tilde(GSTACK_LINK)}` });
+  const gstackTarget = IS_WINDOWS ? undefined : await fs.realpath(GSTACK_LINK).catch(() => null);
+  if (gstackTarget === undefined) optional.checks.push({ status: "info", label: "gstack", detail: "not available on Windows" });
+  else if (gstackTarget === self) optional.checks.push({ status: "ok", label: "gstack", detail: `linked at ${tilde(GSTACK_LINK)}` });
   else if (gstackTarget === null) optional.checks.push({ status: "info", label: "gstack", detail: "not linked   `apart setup --gstack`" });
   else optional.checks.push({ status: "info", label: "gstack", detail: `${tilde(GSTACK_LINK)} belongs to another program` });
 
@@ -693,8 +705,26 @@ const MAC_APPS: [string, string][] = [
   ["chromium", "/Applications/Chromium.app"],
 ];
 
+const WINDOWS_APPS: [string, string[]][] = [
+  ["chrome", ["Google", "Chrome", "Application", "chrome.exe"]],
+  ["arc", ["Microsoft", "WindowsApps", "Arc.exe"]],
+  ["brave", ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]],
+  ["edge", ["Microsoft", "Edge", "Application", "msedge.exe"]],
+  ["vivaldi", ["Vivaldi", "Application", "vivaldi.exe"]],
+  ["chromium", ["Chromium", "Application", "chrome.exe"]],
+];
+
+function installedBrowsers(): [string, string][] {
+  if (process.platform === "darwin") return MAC_APPS.filter(([, app]) => existsSync(app));
+  if (!IS_WINDOWS) return [];
+  return WINDOWS_APPS.flatMap(([name, parts]) => {
+    const found = windowsInstallPaths(process.env, parts).find((candidate) => existsSync(candidate));
+    return found ? [[name, found] as [string, string]] : [];
+  });
+}
+
 async function askDefaultBrowser(style: Style, current: string | undefined): Promise<string> {
-  const found = process.platform === "darwin" ? MAC_APPS.filter(([, app]) => existsSync(app)).map(([name]) => name) : [];
+  const found = installedBrowsers().map(([name]) => name);
   const choices = [...(found.length ? found : ["chrome"]), HEADLESS];
   if (current && !choices.includes(current)) choices.unshift(current);
   const preferred = Math.max(0, choices.indexOf(current ?? choices[0]));
@@ -748,6 +778,7 @@ async function waitForBrowser(browser: string, port: number, style: Style): Prom
 }
 
 async function linkGstack(): Promise<string> {
+  if (IS_WINDOWS) return "skipped the gstack link: gstack's browser skills do not run on Windows";
   const self = await fs.realpath(SCRIPT_PATH).catch(() => SCRIPT_PATH);
   const current = await fs.readlink(GSTACK_LINK).catch(() => null);
   const exists = current !== null || existsSync(GSTACK_LINK);
@@ -814,7 +845,7 @@ async function commandSetup(flags: Map<string, string | true>): Promise<number> 
   console.log("");
   console.log(bold("Next"));
   console.log(`  ${accent("apart doctor")}            ${dim("Check everything")}`);
-  if (!flags.has("gstack")) console.log(`  ${accent("apart setup --gstack")}    ${dim("Let gstack's /browse and /scrape use apart")}`);
+  if (!flags.has("gstack") && !IS_WINDOWS) console.log(`  ${accent("apart setup --gstack")}    ${dim("Let gstack's /browse and /scrape use apart")}`);
   const update = await newerVersion();
   if (update) console.log(`  ${accent("apart update")}            ${dim(`Install ${update.latest}; this is ${VERSION}`)}`);
   console.log("");
@@ -822,9 +853,15 @@ async function commandSetup(flags: Map<string, string | true>): Promise<number> 
   return 0;
 }
 
+function windowsCommand(command: string[]): { file: string; args: string[]; shell: boolean } {
+  if (!IS_WINDOWS || command[0] === process.execPath || command[0] === "git") return { file: command[0], args: command.slice(1), shell: false };
+  return { file: [command[0], ...command.slice(1).map((arg) => (/^[\w@./:=-]+$/.test(arg) ? arg : `"${arg.replace(/"/g, '""')}"`))].join(" "), args: [], shell: true };
+}
+
 function runCommand(command: string[], cwd?: string): Promise<number> {
+  const { file, args, shell } = windowsCommand(command);
   return new Promise((resolve) => {
-    spawn(command[0], command.slice(1), { stdio: "inherit", cwd })
+    spawn(file, args, { stdio: "inherit", cwd, shell })
       .once("exit", (code) => resolve(code ?? 1))
       .once("error", () => resolve(127));
   });
@@ -833,7 +870,8 @@ function runCommand(command: string[], cwd?: string): Promise<number> {
 function captureCommand(command: string[], cwd: string): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
     let out = "";
-    const child = spawn(command[0], command.slice(1), { stdio: ["ignore", "pipe", "ignore"], cwd });
+    const { file, args, shell } = windowsCommand(command);
+    const child = spawn(file, args, { stdio: ["ignore", "pipe", "ignore"], cwd, shell });
     child.stdout.on("data", (chunk) => (out += chunk));
     child.once("exit", (code) => resolve({ code: code ?? 1, out })).once("error", () => resolve({ code: 127, out }));
   });
