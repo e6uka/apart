@@ -4,7 +4,8 @@ import { computeAccessibleName } from "dom-accessibility-api";
 type SnapshotOptions = { interactive?: boolean; maxTextLength?: number; maxEntries?: number; refPrefix?: string };
 type FindKind = "css" | "ref" | "role" | "label" | "text" | "placeholder";
 type TextMatcher = string | { regex: string; flags: string } | null | undefined;
-type FindArg = { selector?: string; ref?: string; role?: string; name?: TextMatcher; text?: TextMatcher; exact?: boolean };
+type Scope = { kind: FindKind; arg: FindArg; nth: number };
+type FindArg = { selector?: string; ref?: string; role?: string; name?: TextMatcher; text?: TextMatcher; exact?: boolean; scope?: Scope };
 type TreeNode = { line: string | null; keep: boolean; children: TreeNode[] };
 type Entry = { ref: string; role: string; name: string; element: Element };
 
@@ -247,20 +248,26 @@ function matches(actual: string, expected: TextMatcher, exact: boolean | undefin
 }
 
 function candidates(kind: FindKind, arg: FindArg): Element[] {
+  if (!arg.scope) return candidatesIn(document, kind, arg);
+  const root = find(arg.scope.kind, arg.scope.arg, arg.scope.nth);
+  return root ? candidatesIn(root, kind, arg) : [];
+}
+
+function candidatesIn(root: Document | Element, kind: FindKind, arg: FindArg): Element[] {
   switch (kind) {
     case "ref": {
       const el = refs.get(arg.ref ?? "");
-      return el && el.isConnected ? [el] : [];
+      return el && el.isConnected && el !== root && root.contains(el) ? [el] : [];
     }
     case "css": {
       const selector = (arg.selector ?? "").trim();
       const refMatch = selector.match(/^\[ref=([^\]]+)\]$/) ?? selector.match(/^((?:f\d+)?e\d+)$/);
-      if (refMatch) return candidates("ref", { ref: refMatch[1] });
-      return Array.from(document.querySelectorAll(selector));
+      if (refMatch) return candidatesIn(root, "ref", { ref: refMatch[1] });
+      return Array.from(root.querySelectorAll(selector));
     }
     case "role": {
       const found: Element[] = [];
-      for (const el of walk()) {
+      for (const el of walk(root)) {
         if (roleOf(el) !== arg.role || !isVisible(el)) continue;
         if (matches(nameOf(el), arg.name, arg.exact)) found.push(el);
       }
@@ -268,7 +275,7 @@ function candidates(kind: FindKind, arg: FindArg): Element[] {
     }
     case "label": {
       const found: Element[] = [];
-      for (const el of walk()) {
+      for (const el of walk(root)) {
         const role = roleOf(el);
         if (!role || !INTERACTIVE_ROLES.has(role) || !isVisible(el)) continue;
         if (matches(nameOf(el), arg.text, arg.exact)) found.push(el);
@@ -276,10 +283,10 @@ function candidates(kind: FindKind, arg: FindArg): Element[] {
       return found;
     }
     case "placeholder": {
-      return Array.from(walk()).filter((el) => matches(el.getAttribute("placeholder") ?? "", arg.text, arg.exact));
+      return Array.from(walk(root)).filter((el) => matches(el.getAttribute("placeholder") ?? "", arg.text, arg.exact));
     }
     case "text": {
-      const all = Array.from(walk()).filter((el) => {
+      const all = Array.from(walk(root)).filter((el) => {
         if (SKIP_TAGS.has(el.tagName.toLowerCase()) || !isVisible(el)) return false;
         return matches((el as HTMLElement).innerText ?? el.textContent ?? "", arg.text, arg.exact);
       });

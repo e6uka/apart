@@ -23,6 +23,11 @@ function chromeForTesting(): string | null {
 const PAGES: Record<string, string> = {
   "/tall": `<!doctype html><body style="margin:0"><div style="height:1500px;background:rgb(0,0,255)"></div>
     <div id="red" style="width:120px;height:120px;background:rgb(255,0,0)"></div><div style="height:1500px;background:rgb(0,0,255)"></div>`,
+  "/compose": `<!doctype html><body>
+    <textarea id="draft" onfocus="setTimeout(() => this.setSelectionRange(this.value.length, this.value.length), 0)">we</textarea>
+    <section id="a"><button onclick="document.getElementById('out').textContent = 'a'">Go</button></section>
+    <section id="b"><button onclick="document.getElementById('out').textContent = 'b'">Go</button></section>
+    <input id="typed"><p id="out">none</p>`,
   "/second": `<!doctype html><title>second</title><p>second page</p>`,
   "/form": `<!doctype html><body style="margin:0">
     <button id="shift" onclick="this.textContent = 'shift=' + event.shiftKey">Shift me</button>
@@ -163,4 +168,27 @@ describe.skipIf(!enabled)("regressions", () => {
     expect(result.error).toBeUndefined();
     expect(text).toMatch(/GOTO=rejected: .*closed/);
   }, 60000);
+
+  it("replaces a field's text when the page moves the caret on focus, scopes finders to a locator, and names regex finders", async () => {
+    const { result, text } = await run(`
+      const pg = await openTab(${JSON.stringify(`${base}/compose`)});
+      await pg.locator("#draft").fill("hello there");
+      console.log("DRAFT=" + await pg.locator("#draft").inputValue());
+      await pg.locator("#b").getByRole("button", { name: "Go" }).click();
+      console.log("OUT=" + await pg.locator("#out").textContent());
+      console.log("SCOPED=" + await pg.locator("#a").getByText("Go").count() + "," + await pg.locator("#missing").getByRole("button").count());
+      await pg.locator("#typed").focus();
+      await pg.keyboard.insertText("inserted");
+      console.log("TYPED=" + await pg.locator("#typed").inputValue());
+      try { await pg.getByRole("button", { name: /^nothing$/i }).click({ timeout: 300 }); } catch (error) { console.log("ERR=" + error.message); }
+      try { await pg.locator("#a").getByText(/^nope$/).click({ timeout: 300 }); } catch (error) { console.log("ERR2=" + error.message); }
+    `);
+    expect(result.ok, text).toBe(true);
+    expect(text).toContain("DRAFT=hello there\n");
+    expect(text).toContain("OUT=b");
+    expect(text).toContain("SCOPED=1,0");
+    expect(text).toContain("TYPED=inserted");
+    expect(text).toContain('ERR=Timeout 300ms exceeded waiting for locator(role=button /^nothing$/i)');
+    expect(text).toContain("ERR2=Timeout 300ms exceeded waiting for locator(css=#a).locator(text=/^nope$/)");
+  }, 30000);
 });
