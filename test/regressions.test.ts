@@ -29,6 +29,7 @@ const PAGES: Record<string, string> = {
     <section id="b"><button onclick="document.getElementById('out').textContent = 'b'">Go</button></section>
     <input id="typed"><p id="out">none</p>`,
   "/second": `<!doctype html><title>second</title><p>second page</p>`,
+  "/lazy": `<!doctype html><title>waiting</title><script>addEventListener("load", () => fetch("/delay").then(() => { document.title = "done"; }));</script>`,
   "/form": `<!doctype html><body style="margin:0">
     <button id="shift" onclick="this.textContent = 'shift=' + event.shiftKey">Shift me</button>
     <input id="first" value="keep me"><input id="locked" disabled><input id="ro" readonly value="ro">
@@ -56,6 +57,20 @@ describe.skipIf(!enabled)("regressions", () => {
       const route = new URL(req.url ?? "/", "http://x").pathname;
       if (route === "/slow") {
         setTimeout(() => res.end("<!doctype html>late"), 5000);
+        return;
+      }
+      if (route === "/delay") {
+        setTimeout(() => res.end("ok"), 1500);
+        return;
+      }
+      if (route === "/moved") {
+        res.writeHead(302, { location: "/second" });
+        res.end();
+        return;
+      }
+      if (route === "/referer") {
+        res.setHeader("content-type", "text/html");
+        res.end(`<!doctype html><body>${req.headers.referer ?? "none"}</body>`);
         return;
       }
       const body = PAGES[route];
@@ -155,6 +170,42 @@ describe.skipIf(!enabled)("regressions", () => {
     `);
     expect(result.error).toBeUndefined();
     expect(text).toContain("WAITED=true");
+  }, 60000);
+
+  it("returns the page's response from navigation, sends a referer and waits for domcontentloaded or networkidle", async () => {
+    const { result, text } = await run(`
+      const pg = await openTab();
+      const ok = await pg.goto(${JSON.stringify(`${base}/second`)});
+      console.log("OK=" + ok.status() + " " + ok.ok());
+      const missing = await pg.goto(${JSON.stringify(`${base}/nope`)});
+      console.log("MISSING=" + missing.status() + " " + missing.ok());
+      const moved = await pg.goto(${JSON.stringify(`${base}/moved`)});
+      console.log("MOVED=" + moved.status() + " " + moved.url() + " from " + (await moved.request().redirectedFrom().response()).status());
+      console.log("HASH=" + (await pg.goto(${JSON.stringify(`${base}/second#part`)})));
+      console.log("RELOAD=" + (await pg.reload()).status());
+      await pg.goto(${JSON.stringify(`${base}/referer`)}, { referer: "http://example.com/from" });
+      console.log("REFERER=" + (await pg.locator("body").textContent()));
+      await pg.goto(${JSON.stringify(`${base}/lazy`)}, { waitUntil: "domcontentloaded" });
+      console.log("DCL=" + (await pg.title()));
+      await pg.goto(${JSON.stringify(`${base}/lazy`)}, { waitUntil: "networkidle" });
+      console.log("IDLE=" + (await pg.title()));
+      await pg.reload({ waitUntil: "domcontentloaded" });
+      await pg.waitForLoadState("networkidle");
+      console.log("STATE=" + (await pg.title()));
+      try { await pg.goto(${JSON.stringify(`${base}/second`)}, { waitUntil: "idle" }); } catch (error) { console.log("BAD=" + error.message); }
+      await closeTab(pg);
+    `);
+    expect(result.error).toBeUndefined();
+    expect(text).toContain("OK=200 true");
+    expect(text).toContain("MISSING=404 false");
+    expect(text).toContain(`MOVED=200 ${base}/second from 302`);
+    expect(text).toContain("HASH=null");
+    expect(text).toContain("RELOAD=200");
+    expect(text).toContain("REFERER=http://example.com/");
+    expect(text).toContain("DCL=waiting");
+    expect(text).toContain("IDLE=done");
+    expect(text).toContain("STATE=done");
+    expect(text).toMatch(/BAD=waitUntil must be one of/);
   }, 60000);
 
   it("fails a navigation that is still loading when the tab closes", async () => {

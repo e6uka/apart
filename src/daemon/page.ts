@@ -41,6 +41,8 @@ type WaitState = "attached" | "detached" | "visible" | "hidden";
 type PageEvent = "dialog" | "download" | WatchEvent;
 type Listener = (value: any) => unknown;
 type DownloadMode = "direct" | "relay" | null;
+type LoadState = "load" | "domcontentloaded" | "networkidle";
+type WaitUntil = LoadState | "commit";
 export interface FrameContext { frameId: string; sessionId?: string }
 interface FrameInfo { id: string; parentId: string | null; sessionId?: string; url: string; name: string }
 interface FrameNode { frame: { id: string; parentId?: string; url: string; name?: string }; childFrames?: FrameNode[] }
@@ -48,6 +50,9 @@ export interface FilePayload { name: string; mimeType?: string; buffer: Uint8Arr
 
 const DEFAULT_TIMEOUT_MS = 30000;
 const LOCATOR_TIMEOUT_MS = 3000;
+const NETWORK_IDLE_MS = 500;
+const LOAD_STATES = ["load", "domcontentloaded", "networkidle"] as const;
+const WAIT_UNTIL = [...LOAD_STATES, "commit"] as const;
 const POLL_INTERVALS_MS = [0, 20, 50, 100, 100, 250, 500];
 const PAPER_SIZES: Record<string, [number, number]> = {
   letter: [8.5, 11], legal: [8.5, 14], tabloid: [11, 17], ledger: [17, 11],
@@ -322,6 +327,8 @@ export class Page {
   private watchReady: Promise<void> = Promise.resolve();
   private consoleReaders = 0;
   private loadWaiters = new Map<() => void, (error: Error) => void>();
+  private domWaiters = new Set<() => void>();
+  private mainLoaderId: string | null = null;
   private detached = false;
   private readonly unsubscribe: () => void;
 
@@ -461,41 +468,42 @@ export class Page {
     return this.send<T>(method, params);
   }
 
-  async goto(url: string, options: { timeout?: number; waitUntil?: "load" | "commit" | "domcontentloaded" | "networkidle" } = {}): Promise<void> {
+  async goto(url: string, options: { timeout?: number; waitUntil?: WaitUntil; referer?: string } = {}): Promise<NetworkResponse | null> {
     await this.gate();
+    const waitUntil = oneOf(options.waitUntil ?? "load", WAIT_UNTIL, "waitUntil");
+    if (options.referer !== undefined && typeof options.referer !== "string") throw new Error("referer must be a URL string");
     const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
-    const load = this.waitForLoad(timeout, `navigation to ${url}`);
-    const result = await this.send<{ errorText?: string }>("Page.navigate", { url }).catch((error) => {
+    const deadline = this.control.now() + timeout;
+    const tracking = await this.trackNetwork();
+    const mark = this.watch.requestMark();
+    const load = this.waitForLoad(timeout, `navigation to ${url}`, waitUntil === "domcontentloaded" ? "domcontentloaded" : "load");
+    const result = await this.send<{ loaderId?: string; errorText?: string }>("Page.navigate", { url, ...(options.referer ? { referrer: options.referer } : {}) }).catch((error) => {
       load.cancel();
       throw error;
     });
-    if (result.errorText) {
+    if (result.errorText && !(result.errorText === "net::ERR_HTTP_RESPONSE_CODE_FAILURE" && result.loaderId)) {
       load.cancel();
       throw new Error(`Navigation to ${url} failed: ${result.errorText}`);
     }
     this.currentUrl = url;
     this.worlds.clear();
-    if (options.waitUntil === "commit") {
-      load.cancel();
-      return;
-    }
-    await load.promise;
+    if (waitUntil === "commit") load.cancel();
+    else await load.promise;
+    if (waitUntil === "networkidle") await this.waitForNetworkIdle(mark, deadline, `the network to go idle after navigating to ${url}`);
+    return tracking && result.loaderId ? this.documentResponse(result.loaderId, deadline) : null;
   }
 
-  async reload(options: { timeout?: number } = {}): Promise<void> {
+  async reload(options: { timeout?: number; waitUntil?: LoadState } = {}): Promise<NetworkResponse | null> {
     await this.gate();
-    const load = this.waitForLoad(options.timeout ?? DEFAULT_TIMEOUT_MS, "reload");
-    await this.send("Page.reload");
-    this.worlds.clear();
-    await load.promise;
+    return this.navigateAndWait("reload", options, () => this.send("Page.reload"));
   }
 
-  async goBack(options: { timeout?: number } = {}): Promise<void> {
-    await this.navigateHistory(-1, options.timeout ?? DEFAULT_TIMEOUT_MS);
+  async goBack(options: { timeout?: number; waitUntil?: LoadState } = {}): Promise<NetworkResponse | null> {
+    return this.navigateHistory(-1, options);
   }
 
-  async goForward(options: { timeout?: number } = {}): Promise<void> {
-    await this.navigateHistory(1, options.timeout ?? DEFAULT_TIMEOUT_MS);
+  async goForward(options: { timeout?: number; waitUntil?: LoadState } = {}): Promise<NetworkResponse | null> {
+    return this.navigateHistory(1, options);
   }
 
   async title(): Promise<string> {
@@ -583,10 +591,16 @@ export class Page {
     await sleep(ms);
   }
 
-  async waitForLoadState(state: "load" | "domcontentloaded" | "networkidle" = "load", options: { timeout?: number } = {}): Promise<void> {
+  async waitForLoadState(state: LoadState = "load", options: { timeout?: number } = {}): Promise<void> {
+    const wanted = oneOf(state, LOAD_STATES, "state");
+    const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
+    const deadline = this.control.now() + timeout;
+    if (wanted === "networkidle" && !(await this.trackNetwork())) throw new Error("Cannot wait for networkidle: Chrome refused to report network activity for this tab");
     const ready = (await this.evaluate("document.readyState")) as string;
-    if (ready === "complete" || (state === "domcontentloaded" && ready === "interactive")) return;
-    await this.waitForLoad(options.timeout ?? DEFAULT_TIMEOUT_MS, "load state").promise;
+    if (!(ready === "complete" || (wanted === "domcontentloaded" && ready === "interactive"))) {
+      await this.waitForLoad(timeout, `load state ${wanted}`, wanted === "domcontentloaded" ? "domcontentloaded" : "load").promise;
+    }
+    if (wanted === "networkidle") await this.waitForNetworkIdle(this.watch.documentMark(this.mainLoaderId), deadline, "load state networkidle");
   }
 
   async waitForURL(pattern: string | RegExp | ((url: string) => boolean), options: { timeout?: number } = {}): Promise<void> {
@@ -1218,34 +1232,89 @@ export class Page {
     return executionContextId;
   }
 
-  private async navigateHistory(delta: number, timeout: number): Promise<void> {
+  private async navigateHistory(delta: number, options: { timeout?: number; waitUntil?: LoadState }): Promise<NetworkResponse | null> {
     const history = await this.send<{ currentIndex: number; entries: { id: number }[] }>("Page.getNavigationHistory");
     const entry = history.entries[history.currentIndex + delta];
-    if (!entry) return;
-    const load = this.waitForLoad(timeout, "history navigation");
-    await this.send("Page.navigateToHistoryEntry", { entryId: entry.id });
-    this.worlds.clear();
-    await load.promise;
+    if (!entry) return null;
+    return this.navigateAndWait("history navigation", options, () => this.send("Page.navigateToHistoryEntry", { entryId: entry.id }));
   }
 
-  private waitForLoad(timeout: number, what: string): { promise: Promise<void>; cancel: () => void } {
+  private async navigateAndWait(what: string, options: { timeout?: number; waitUntil?: LoadState }, start: () => Promise<unknown>): Promise<NetworkResponse | null> {
+    const waitUntil = oneOf(options.waitUntil ?? "load", LOAD_STATES, "waitUntil");
+    const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
+    const deadline = this.control.now() + timeout;
+    const tracking = await this.trackNetwork();
+    const mark = this.watch.requestMark();
+    const before = this.mainLoaderId;
+    const load = this.waitForLoad(timeout, what, waitUntil === "domcontentloaded" ? "domcontentloaded" : "load");
+    await start().catch((error) => {
+      load.cancel();
+      throw error;
+    });
+    this.worlds.clear();
+    await load.promise;
+    if (waitUntil === "networkidle") await this.waitForNetworkIdle(mark, deadline, `the network to go idle after ${what}`);
+    const loaderId = this.mainLoaderId;
+    return tracking && loaderId && loaderId !== before ? this.documentResponse(loaderId, deadline) : null;
+  }
+
+  private async trackNetwork(): Promise<boolean> {
+    if (this.watch.networkOn) return true;
+    try {
+      await this.watch.startNetwork(this.watchSessions());
+      return true;
+    } catch (error) {
+      this.log(`[could not watch the network, so navigation returns no response: ${error instanceof Error ? error.message : String(error)}]`);
+      return false;
+    }
+  }
+
+  private async documentResponse(loaderId: string, deadline: number): Promise<NetworkResponse | null> {
+    let cancel: () => void = () => undefined;
+    const late = new Promise<null>((resolve) => {
+      cancel = this.control.timer(Math.max(0, deadline - this.control.now()), () => resolve(null));
+    });
+    try {
+      return await Promise.race([this.watch.documentResponse(loaderId), late]);
+    } finally {
+      cancel();
+    }
+  }
+
+  private async waitForNetworkIdle(mark: number, deadline: number, what: string): Promise<void> {
+    let quietSince = this.control.now();
+    for (;;) {
+      if (this.detached) throw new Error(`Tab ${this.targetId} closed while waiting for ${what}`);
+      const now = this.control.now();
+      if (this.watch.busySince(mark) > 0) quietSince = now;
+      else if (now - quietSince >= NETWORK_IDLE_MS) return;
+      if (now > deadline) throw new TimeoutError(`Timeout exceeded waiting for ${what}: ${this.watch.busySince(mark)} request(s) still running`);
+      await sleep(100);
+    }
+  }
+
+  private waitForLoad(timeout: number, what: string, state: "load" | "domcontentloaded" = "load"): { promise: Promise<void>; cancel: () => void } {
     let settle: () => void = () => undefined;
     let cancelTimer: () => void = () => undefined;
     const promise = new Promise<void>((resolve, reject) => {
       settle = () => {
         cancelTimer();
         this.loadWaiters.delete(settle);
+        this.domWaiters.delete(settle);
         resolve();
       };
       cancelTimer = this.control.timer(timeout, () => {
         this.loadWaiters.delete(settle);
+        this.domWaiters.delete(settle);
         reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${what}`));
       });
       this.loadWaiters.set(settle, (error) => {
         cancelTimer();
         this.loadWaiters.delete(settle);
+        this.domWaiters.delete(settle);
         reject(error);
       });
+      if (state === "domcontentloaded") this.domWaiters.add(settle);
     });
     promise.catch(() => undefined);
     return { promise, cancel: settle };
@@ -1259,6 +1328,7 @@ export class Page {
   private abandonLoadWaiters(reason: string): void {
     for (const reject of Array.from(this.loadWaiters.values())) reject(new Error(reason));
     this.loadWaiters.clear();
+    this.domWaiters.clear();
   }
 
   private onChildAttached(params: Record<string, any>): void {
@@ -1327,6 +1397,7 @@ export class Page {
         if (!params.frame?.parentId) {
           this.currentUrl = params.frame.url;
           this.mainFrameId = params.frame.id;
+          this.mainLoaderId = typeof params.frame.loaderId === "string" ? params.frame.loaderId : null;
           this.worlds.clear();
           this.watch.navigated();
           this.onVisit(params.frame.url);
@@ -1354,6 +1425,7 @@ export class Page {
         void this.syncOverlay();
         break;
       case "Page.domContentEventFired":
+        for (const settle of Array.from(this.domWaiters)) settle();
         void this.syncOverlay();
         break;
       case "Page.javascriptDialogOpening":
@@ -1372,6 +1444,11 @@ export class Page {
 }
 
 type Handle = { objectId: string; ctx?: FrameContext };
+
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], name: string): T {
+  if (allowed.includes(value as T)) return value as T;
+  throw new Error(`${name} must be one of ${allowed.map((item) => JSON.stringify(item)).join(", ")}, not ${JSON.stringify(value)}`);
+}
 
 function describeMatcher(value: unknown): string {
   if (typeof value === "string") return JSON.stringify(value);

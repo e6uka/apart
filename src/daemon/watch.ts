@@ -17,6 +17,7 @@ const MAX_PENDING_KEYS = 1000;
 const EXTRA_INFO_GRACE_MS = 1000;
 const EXTRA_INFO_WAIT_MS = 3000;
 const MAX_RECENT_REQUESTS = 500;
+const MAX_DOCUMENTS = 20;
 const LOG_LEVELS: Record<string, string> = { verbose: "debug", info: "info", warning: "warning", error: "error" };
 const RESOURCE_TYPES: Record<string, string> = { XHR: "xhr", EventSource: "eventsource", WebSocket: "websocket", TextTrack: "texttrack", CSPViolationReport: "cspviolationreport" };
 
@@ -189,6 +190,7 @@ export class Request {
   private readonly answered = deferred<Response | null>();
   private readonly settled = deferred<void>();
   private readonly extraArrived = deferred<void>();
+  _seq = 0;
 
   constructor(private readonly info: Params, readonly sessionId: string | undefined, private readonly previous: Request | null) {
     if (previous) previous.next = this;
@@ -422,6 +424,8 @@ export class Watcher {
   private readonly pendingRequestExtra = new Map<string, Record<string, unknown>[]>();
   private readonly pendingResponseExtra = new Map<string, Params[]>();
   private readonly sockets = new Map<string, WebSocket>();
+  private readonly documents = new Map<string, Request>();
+  private requestCount = 0;
 
   constructor(private readonly send: Send, private readonly emit: Emit, private readonly log: Log) {}
 
@@ -462,6 +466,28 @@ export class Watcher {
       this.networkOn = false;
       throw error;
     })));
+  }
+
+  requestMark(): number {
+    return this.requestCount;
+  }
+
+  documentMark(loaderId: string | null): number {
+    const request = loaderId ? this.documents.get(loaderId) : undefined;
+    let first = request;
+    while (first?.redirectedFrom()) first = first.redirectedFrom()!;
+    return first ? first._seq - 1 : 0;
+  }
+
+  busySince(mark: number): number {
+    let busy = 0;
+    for (const request of this.inflight.values()) if (request._seq > mark) busy += 1;
+    return busy;
+  }
+
+  async documentResponse(loaderId: string): Promise<Response | null> {
+    const request = this.documents.get(loaderId);
+    return request ? request.response() : null;
   }
 
   attachSession(sessionId: string): void {
@@ -637,6 +663,12 @@ export class Watcher {
     const request = new Request(params, sessionId, previous && params.redirectResponse ? previous : null);
     const extra = this.takeQueued(this.pendingRequestExtra, key, (headers) => pathOf(headers) === null || pathOf(headers) === requestPath(request));
     if (extra) request._setExtra(extra);
+    request._seq = ++this.requestCount;
+    if (sessionId === undefined && request.isNavigationRequest()) {
+      this.documents.delete(String(params.loaderId));
+      this.documents.set(String(params.loaderId), request);
+      if (this.documents.size > MAX_DOCUMENTS) this.documents.delete(this.documents.keys().next().value as string);
+    }
     this.inflight.set(key, request);
     this.emit("request", request);
   }
