@@ -56,6 +56,7 @@ export interface ExtensionState {
   defaultBrowser: RunBrowser | null;
   browser: string | null;
   browsers: string[] | null;
+  families: string[] | null;
   browserName: string | null;
   keepTabs: boolean | null;
   overlay: boolean | null;
@@ -63,7 +64,7 @@ export interface ExtensionState {
 }
 
 export async function readState(): Promise<ExtensionState> {
-  const stored = await chrome.storage.local.get(["status", "daemon", "current", "runs", "port", "defaultBrowser", "keepTabs", "overlay", "browser", "browsers", "browserName", "latestVersion"]);
+  const stored = await chrome.storage.local.get(["status", "daemon", "current", "runs", "port", "defaultBrowser", "keepTabs", "overlay", "browser", "browsers", "families", "browserName", "latestVersion"]);
   return {
     status: (stored.status as ExtensionState["status"]) ?? null,
     daemon: (stored.daemon as DaemonInfo) ?? null,
@@ -73,6 +74,7 @@ export async function readState(): Promise<ExtensionState> {
     defaultBrowser: isBrowserName(stored.defaultBrowser) ? stored.defaultBrowser : null,
     browser: isBrowserName(stored.browser) ? stored.browser : null,
     browsers: Array.isArray(stored.browsers) ? (stored.browsers as unknown[]).filter(isBrowserName) : null,
+    families: Array.isArray(stored.families) ? (stored.families as unknown[]).filter(isBrowserName) : null,
     browserName: isBrowserName(stored.browserName) ? stored.browserName : null,
     keepTabs: typeof stored.keepTabs === "boolean" ? stored.keepTabs : null,
     overlay: typeof stored.overlay === "boolean" ? stored.overlay : null,
@@ -156,7 +158,7 @@ const COPY: Record<ConnectionState, { tab: string; title: string; body: string }
   running: { tab: "Working", title: "Running a script", body: "Tabs it opens appear in the pink apart group and stay open for the next run." },
   disconnected: { tab: "Offline", title: "Not connected", body: "This extension works with the apart command line tool. New here? Install it in your terminal and run setup. Already installed? Run doctor." },
   rejected: { tab: "Refused", title: "Connection refused", body: "The daemon did not accept this extension. Update apart in your terminal so the two match, then check again." },
-  replaced: { tab: "Elsewhere", title: "Connected in another profile", body: "Another profile of this browser took over the connection. Give each profile its own name below to use both, or check again to take it back here." },
+  replaced: { tab: "Elsewhere", title: "Name taken elsewhere", body: "Another browser or profile connected with this same name and took over. Give this one a different name below to use both, or check again to take it back here." },
 };
 
 export function renderStatusCard(root: HTMLElement, state: ExtensionState, options: { compact?: boolean } = {}): void {

@@ -34,7 +34,7 @@ function savedLabel(browser: RunBrowser): string {
 
 function choiceDescription(name: string, state: ExtensionState): string {
   if (name === HEADLESS) return "A hidden Chrome apart starts itself, signed out. Its runs still show in Activity.";
-  if (!(state.browsers ?? []).includes(name)) return "Not connected right now. Runs wait for it, then fail if it does not connect.";
+  if (!(state.browsers ?? []).includes(name) && !(state.families ?? []).includes(name)) return "Not connected right now. Runs wait for it, then fail if it does not connect.";
   if (name === state.browser) return "This browser. Signed in as you, in the pink apart group, so you can watch it work.";
   return "Signed in as you, in that browser.";
 }
@@ -53,6 +53,7 @@ function renderName(state: ExtensionState): void {
     nameInput.value = state.browserName ?? "";
     nameLoaded = true;
   }
+  nameInput.placeholder = !state.browserName && state.browser ? `automatic: ${state.browser}` : "automatic";
   const reconnected = (state.status?.at ?? 0) > nameSavedAt && connectionState(state) !== "disconnected";
   if (pendingName !== null && reconnected && state.browser && (!pendingName || state.browser === pendingName)) {
     nameMessage.className = "message ok";

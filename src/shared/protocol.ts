@@ -1,5 +1,7 @@
 export const PROTOCOL_VERSION = 1;
 export const DEFAULT_PORT = 27170;
+export const PROFILE_MARKER_PREFIX = "https://apart.invalid/profile/";
+export const PROFILE_CACHE_NAME = "apart-profile";
 export const EXTENSION_ID = "omkiljjaphabkenjdljjaopfdfadjgab";
 export const EXTENSION_ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 export const STORE_EXTENSION_IDS: readonly string[] = ["aejkpibmfgojapfgoplgnokmblmacgpe"];
@@ -50,6 +52,7 @@ export interface ExtHello {
   extensionVersion: string;
   historyClearedAt?: number;
   name?: string;
+  profile?: string;
   brands?: string[];
 }
 
@@ -116,7 +119,7 @@ export type DaemonToExt =
   | { type: "run-finished"; run: RunRecord }
   | { type: "run-ended"; id: string }
   | { type: "history"; runs: RunRecord[] }
-  | { type: "config"; defaultBrowser: RunBrowser; keepTabs: boolean; overlay?: boolean; browsers?: string[]; latestVersion?: string | null };
+  | { type: "config"; defaultBrowser: RunBrowser; keepTabs: boolean; overlay?: boolean; browsers?: string[]; families?: string[]; latestVersion?: string | null };
 
 export const RUN_HISTORY_LIMIT = 200;
 export const MAX_URLS_PER_RUN = 20;
@@ -178,7 +181,7 @@ export interface DaemonStatus {
   uptimeMs: number;
   extensionConnected: boolean;
   extensionVersion: string | null;
-  browsers: { name: string; version: string; store?: boolean }[];
+  browsers: { name: string; version: string; store?: boolean; family?: string }[];
   running: boolean;
   headlessRunning: boolean;
   defaultBrowser: RunBrowser;
