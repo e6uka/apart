@@ -12,6 +12,7 @@ const PROFILE_PATTERN = /^[0-9a-f]{32}$/;
 const ENTRY_HEAD_BYTES = 1024;
 const MAX_CACHE_ENTRIES = 20000;
 const RETRY_LOCATE_MS = 1000;
+const MAX_PROFILES = 64;
 
 export interface PeerInfo {
   browser: string;
@@ -278,7 +279,7 @@ export class ProfileNames {
     let pruned = false;
     for (const [id, entry] of entries) {
       if (id === profile || !entry.dir) continue;
-      const gone = live && path.dirname(entry.dir) === live.userDataDir && !live.dirs.includes(path.basename(entry.dir));
+      const gone = (live && path.dirname(entry.dir) === live.userDataDir && !live.dirs.includes(path.basename(entry.dir))) || !existsSync(entry.dir);
       if (entry.dir === dir || gone) pruned = entries.delete(id) || pruned;
     }
     const known = entries.get(profile);
@@ -287,10 +288,14 @@ export class ProfileNames {
     const base = name;
     for (let n = 2; taken.has(name); n++) name = numbered(base, n);
     const entry: Entry = { browser, name, ...(dir ? { dir } : {}), ...(app ?? known?.app ? { app: app ?? known?.app } : {}) };
-    if (pruned || !known || known.name !== entry.name || known.dir !== entry.dir || known.browser !== browser || known.app !== entry.app) {
-      entries.set(profile, entry);
-      await this.save(entries);
+    const changed = pruned || !known || known.name !== entry.name || known.dir !== entry.dir || known.browser !== browser || known.app !== entry.app || Array.from(entries.keys()).at(-1) !== profile;
+    entries.delete(profile);
+    entries.set(profile, entry);
+    for (const id of entries.keys()) {
+      if (entries.size <= MAX_PROFILES) break;
+      entries.delete(id);
     }
+    if (changed) await this.save(entries);
     return name;
   }
 

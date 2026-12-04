@@ -212,13 +212,13 @@ Each `repl` call is a fresh session. Variables do not persist between calls. Tab
 - `waitForSelector(sel, { state, timeout })`, `waitForURL(pattern)`, `waitForLoadState()`, `waitForFunction(fn)`, `waitForTimeout(ms)`
 - `screenshot({ path, type: "png" | "jpeg" | "webp", quality, fullPage, clip })` → `Buffer`
 - `pdf({ path, format, landscape, printBackground, margin, pageRanges })` → `Buffer`
-- `setViewportSize({ width, height })`, `bringToFront()`, `keyboard.press(key)`, `keyboard.type(text)`, `mouse.click(x, y)`
+- `setViewportSize({ width, height })`, `bringToFront()`, `keyboard.press(key)`, `keyboard.type(text)`, `keyboard.insertText(text)`, `mouse.click(x, y)`
 - `setOffline(offline)`, `isOffline()` — cut the tab off from the network (Chrome DevTools' Offline mode) or bring it back. It covers the page, its frames and its workers: requests fail, `navigator.onLine` is `false` and the page gets `offline` and `online` events. Other tabs stay online, and apart brings the tab back online when the script lets go of it.
 - `_sendToTarget(method, params)` — raw DevTools Protocol command
 
 **Locator**
 
-`click`, `dblclick`, `hover`, `focus`, `fill`, `clear`, `type`, `press`, `check`, `uncheck`, `selectOption`, `setInputFiles(files)`, `textContent`, `innerText`, `innerHTML`, `inputValue`, `getAttribute`, `isVisible`, `isHidden`, `isEnabled`, `isChecked`, `count`, `all`, `first`, `last`, `nth`, `boundingBox`, `evaluate(fn)`, `screenshot({ path, margin })`, `waitFor({ state, timeout })`, `scrollIntoViewIfNeeded`.
+`click`, `dblclick`, `hover`, `focus`, `fill`, `clear`, `type`, `press`, `check`, `uncheck`, `selectOption`, `setInputFiles(files)`, `textContent`, `innerText`, `innerHTML`, `inputValue`, `getAttribute`, `isVisible`, `isHidden`, `isEnabled`, `isChecked`, `count`, `all`, `first`, `last`, `nth`, `boundingBox`, `evaluate(fn)`, `screenshot({ path, margin })`, `waitFor({ state, timeout })`, `scrollIntoViewIfNeeded`, and `locator`, `getByRole`, `getByLabel`, `getByText`, `getByPlaceholder` and `getByTestId` to search inside the element (`pg.locator("#cart").getByRole("button", { name: "Remove" })`).
 
 Before clicking, apart checks that the element is what sits under the click point. If something covers it (an overlay, a collapsed section, a cookie banner), it waits up to the timeout and then fails with an error naming what is in the way, instead of clicking the wrong thing. `click({ force: true })` skips the check.
 

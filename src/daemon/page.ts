@@ -70,6 +70,23 @@ const HIT_TEST = `function(px, py) {
   for (let node = hit; node; node = node.parentNode || node.host) if (node === this) return "";
   return "<" + __apart.describe(hit) + ">";
 }`;
+const SELECT_ALL = `function() {
+  if (this.isContentEditable) {
+    const range = this.ownerDocument.createRange();
+    range.selectNodeContents(this);
+    const selection = this.ownerDocument.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  } else {
+    this.select();
+  }
+}`;
+
+const APPENDED_TO = `function(value) {
+  const now = this.isContentEditable ? this.innerText.replace(/\\n+$/, "") : this.value;
+  return now !== value && now.includes(value);
+}`;
+
 const HAS_FOCUS = `function() {
   let active = this.ownerDocument.activeElement;
   while (active && active.shadowRoot && active.shadowRoot.activeElement) active = active.shadowRoot.activeElement;
@@ -270,7 +287,7 @@ export class TimeoutError extends Error {
 
 export class Page {
   readonly targetId: string;
-  readonly keyboard: { press: (key: string) => Promise<void>; type: (text: string) => Promise<void> };
+  readonly keyboard: { press: (key: string) => Promise<void>; type: (text: string) => Promise<void>; insertText: (text: string) => Promise<void> };
   readonly mouse: {
     click: (x: number, y: number, options?: { button?: "left" | "right" | "middle"; clickCount?: number }) => Promise<void>;
     move: (x: number, y: number) => Promise<void>;
@@ -323,7 +340,7 @@ export class Page {
     this.currentUrl = initialUrl;
     this.watch = new Watcher((method, params, sessionId) => this.send(method, params, sessionId), (event, value) => void this.emitEvent(event, value), log);
     this.unsubscribe = bridge.onTab(tabId, (event) => this.onEvent(event));
-    this.keyboard = { press: (key) => this.pressKey(key), type: (text) => this.insertText(text) };
+    this.keyboard = { press: (key) => this.pressKey(key), type: (text) => this.insertText(text), insertText: (text) => this.insertText(text) };
     this.mouse = {
       click: (x, y, options) => this.mouseClick(x, y, options),
       move: (x, y) => this.mouseMove(x, y),
@@ -1356,6 +1373,22 @@ export class Page {
 
 type Handle = { objectId: string; ctx?: FrameContext };
 
+function describeMatcher(value: unknown): string {
+  if (typeof value === "string") return JSON.stringify(value);
+  if (value && typeof value === "object" && "regex" in value) {
+    const { regex, flags } = value as { regex: string; flags: string };
+    return `/${regex}/${flags}`;
+  }
+  return String(value);
+}
+
+function describeSelector(kind: string, arg: Record<string, unknown>, index: number): string {
+  const detail = kind === "css" ? String(arg.selector) : kind === "role" ? `${arg.role}${arg.name ? ` ${describeMatcher(arg.name)}` : ""}` : kind === "ref" ? String(arg.ref) : describeMatcher(arg.text);
+  const own = `locator(${kind}=${detail})${index ? `.nth(${index})` : ""}`;
+  const scope = arg.scope as { kind: string; arg: Record<string, unknown>; nth: number } | undefined;
+  return scope ? `${describeSelector(scope.kind, scope.arg, scope.nth)}.${own}` : own;
+}
+
 class PausedMidAction extends Error {}
 type FrameResolver = () => Promise<FrameContext>;
 
@@ -1389,6 +1422,18 @@ export class Locator {
   last(): Locator { return new Locator(this.page, this.selector, -1, this.frame); }
   nth(index: number): Locator { return new Locator(this.page, this.selector, index, this.frame); }
   inFrame(frame: FrameResolver): Locator { return new Locator(this.page, this.selector, this.index, frame); }
+
+  locator(selector: string): Locator { return this.within(this.page.locator(selector)); }
+  getByRole(role: string, options: { name?: string | RegExp; exact?: boolean } = {}): Locator { return this.within(this.page.getByRole(role, options)); }
+  getByLabel(text: string, options: { exact?: boolean } = {}): Locator { return this.within(this.page.getByLabel(text, options)); }
+  getByText(text: string | RegExp, options: { exact?: boolean } = {}): Locator { return this.within(this.page.getByText(text, options)); }
+  getByPlaceholder(text: string, options: { exact?: boolean } = {}): Locator { return this.within(this.page.getByPlaceholder(text, options)); }
+  getByTestId(id: string): Locator { return this.within(this.page.getByTestId(id)); }
+
+  private within(inner: Locator): Locator {
+    const scope = { kind: this.selector.kind, arg: this.selector.arg, nth: this.index };
+    return new Locator(this.page, { kind: inner.selector.kind, arg: { ...inner.selector.arg, scope } }, 0, this.frame);
+  }
 
   async all(): Promise<Locator[]> {
     const total = await this.count();
@@ -1500,8 +1545,12 @@ export class Locator {
       if (mode === "locked") throw new Error(`${this.describe()} is disabled or read-only, so it cannot be filled`);
       if (mode === "text" && !(await this.call(handle, HAS_FOCUS))) throw new Error(`${this.describe()} did not take focus, so apart did not type into it`);
       if (mode !== "text") return;
-      if (value === "") await this.page.pressKey("Delete");
-      else await this.page.insertText(value);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await this.call(handle, SELECT_ALL);
+        if (value === "") await this.page.pressKey("Delete");
+        else await this.page.insertText(value);
+        if (value === "" || !(await this.call(handle, APPENDED_TO, [value]))) return;
+      }
     }, options.timeout);
   }
 
@@ -1681,9 +1730,7 @@ export class Locator {
   }
 
   describe(): string {
-    const { kind, arg } = this.selector;
-    const detail = kind === "css" ? String(arg.selector) : kind === "role" ? `${arg.role}${arg.name ? ` "${arg.name}"` : ""}` : String(arg.text ?? arg.ref);
-    return `locator(${kind}=${detail})${this.index ? `.nth(${this.index})` : ""}`;
+    return describeSelector(this.selector.kind, this.selector.arg, this.index);
   }
 
   private context(): Promise<FrameContext | undefined> {

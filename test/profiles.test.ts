@@ -249,3 +249,20 @@ describe("profiles connecting to the bridge", () => {
     expect(await old.closed).toBe(1012);
   });
 });
+
+describe("the list of profiles apart remembers", () => {
+  it("drops profiles whose folder is gone and keeps only the most recently seen", async () => {
+    const file = path.join(tempDir("apart-profiles-"), "profiles.json");
+    const missing = path.join(tempDir("apart-gone-"), "nowhere", "Default");
+    writeFileSync(file, JSON.stringify({ [WORK]: { browser: "chrome", name: "chrome-work", dir: missing } }));
+    const names = new ProfileNames(file, { retryMs: 0, locate: async () => null });
+    expect((await names.match(HOME, { browser: "chrome" })).name).toBe("chrome");
+    expect(parseProfiles(readFileSync(file, "utf8")).has(WORK)).toBe(false);
+    for (let i = 0; i < 70; i++) await names.match(i.toString(16).padStart(32, "0"), { browser: "edge" });
+    await names.match(HOME, { browser: "chrome" });
+    const kept = parseProfiles(readFileSync(file, "utf8"));
+    expect(kept.size).toBe(64);
+    expect(kept.has(HOME)).toBe(true);
+    expect(kept.has("0".repeat(32))).toBe(false);
+  });
+});
