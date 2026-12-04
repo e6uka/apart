@@ -201,7 +201,7 @@ Each `repl` call is a fresh session. Variables do not persist between calls. Tab
 
 **Page**
 
-- `goto(url, { timeout, waitUntil, referer })`, `reload({ timeout, waitUntil })`, `goBack()`, `goForward()` → the page's `Response`, or `null` when the navigation stays on the same document (a `#hash` change) or loads nothing from the network (`about:blank`). An HTTP error such as a 404 does not throw: check `response.status()` or `response.ok()`. After a redirect the response is the final one; `response.request().redirectedFrom()` leads back through the hops
+- `goto(url, { timeout, waitUntil, referer })`, `reload({ timeout, waitUntil })`, `goBack({ timeout, waitUntil })`, `goForward({ timeout, waitUntil })` → the page's `Response`, or `null` when the navigation stays on the same document (a `#hash` change) or loads nothing from the network (`about:blank`). An HTTP error such as a 404 does not throw: check `response.status()` or `response.ok()`. After a redirect the response is the final one; `response.request().redirectedFrom()` leads back through the hops
 - `waitUntil` is `"load"` (default), `"domcontentloaded"`, `"networkidle"` (load, then 500 ms with no requests running) or, for `goto` only, `"commit"`
 - `url()`, `title()`, `content()`
 - `evaluate(fnOrString, ...args)` — in the page's main world; return JSON-serialisable values

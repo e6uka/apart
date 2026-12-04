@@ -38,7 +38,7 @@ Everything the developer dashboard asks for, ready to paste. The store shows the
 > What it will not do:
 > • It never talks to any server. It only connects to apart on your own computer (127.0.0.1).
 > • It only touches tabs a script opened, or a tab you hand to a script on purpose.
-> • It does not read or export your cookies or passwords on its own. A script you run can see the request headers, cookies included, of the tab traffic it watches, and they stay on your computer.
+> • It does not read or export your cookies or passwords on its own. A script you run can see the request headers, cookies included, of the pages it opens and the tab traffic it watches, and they stay on your computer.
 > • It only looks at downloads that finish while a script is running.
 >
 > Chrome shows "apart started debugging this browser" while a script runs. That is Chrome's standard notice for extensions that use the debugger.
@@ -81,7 +81,7 @@ Everything the developer dashboard asks for, ready to paste. The store shows the
 **Data usage.** Tick these, because the extension handles them, even though nothing leaves the device:
 
 - **Website content:** page text and screenshots are passed to the apart program on the user's computer, for the script the user ran.
-- **Authentication information:** when a script watches a tab's network traffic, the cookie and authorization headers of those requests are passed to the apart program on the user's computer, for that script.
+- **Authentication information:** when a script navigates a tab or watches its network traffic, the cookie and authorization headers of those requests are passed to the apart program on the user's computer, for that script.
 - **Web history:** the activity log keeps the addresses of pages each run visited, without query strings or fragments, in local extension storage.
 
 Downloaded files a script triggers stay on the user's computer: Chrome saves them as usual, and the extension tells the apart program where, so it can copy them into that run's folder. That is covered by Website content.
