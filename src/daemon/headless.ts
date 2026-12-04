@@ -10,7 +10,7 @@ import { windowsInstallPaths } from "../shared/browsers";
 import type { ExtRequestMethod, TabInfo } from "../shared/protocol";
 
 const REQUEST_TIMEOUT_MS = 60000;
-const LAUNCH_TIMEOUT_MS = 20000;
+const LAUNCH_TIMEOUT_MS = 45000;
 const CLOSE_GRACE_MS = 3000;
 const DEFAULT_IDLE_MS = 5 * 60 * 1000;
 const STDERR_TAIL_BYTES = 4000;
