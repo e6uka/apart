@@ -49,6 +49,7 @@ function pages(port: number): Record<string, { type: string; body: string; heade
         <p id="out">idle</p><iframe title="Grand" src="/grand" width="200" height="60"></iframe>`,
     },
     "/grand": { type: "text/html", body: `<!doctype html><button onclick="this.textContent = 'grand clicked'">Grand</button>` },
+    "/echo": { type: "text/html", body: "<!doctype html><title>echo</title>echo body" },
     "/report": { type: "text/csv", body: "a,b\n1,2\n", headers: { "content-disposition": "attachment; filename=report.csv" } },
   };
 }
@@ -110,6 +111,11 @@ const SCRIPT = (url: string) => `
 
   const shot = await annotatedScreenshot(pg);
   console.log("ANNOTATED=" + (shot.refCount > 4));
+
+  const echoed = await pg.goto(${JSON.stringify(url)} + "echo", { referer: "http://example.com/from" });
+  console.log("NAV=" + echoed.status() + " " + (await echoed.text()).includes("echo body") + " " + (await echoed.request().allHeaders()).referer);
+  const missing = await pg.goto(${JSON.stringify(url)} + "missing");
+  console.log("NAV_MISSING=" + missing.status() + " " + missing.ok());
   await closeTab(pg);
 `;
 
@@ -140,6 +146,8 @@ function expectFeatures(text: string): void {
   expect(text).toContain('BLOB=hello.txt "hello"');
   expect(text).toContain('COVERED=locator(css=#under) is covered by <div> at the point a');
   expect(text).toContain("ANNOTATED=true");
+  expect(text).toContain("NAV=200 true http://example.com/");
+  expect(text).toContain("NAV_MISSING=404 false");
 }
 
 async function startServer(): Promise<{ server: Server; url: string }> {

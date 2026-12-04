@@ -201,7 +201,9 @@ Each `repl` call is a fresh session. Variables do not persist between calls. Tab
 
 **Page**
 
-- `goto(url, { timeout })`, `reload()`, `goBack()`, `goForward()`, `url()`, `title()`, `content()`
+- `goto(url, { timeout, waitUntil, referer })`, `reload({ timeout, waitUntil })`, `goBack({ timeout, waitUntil })`, `goForward({ timeout, waitUntil })` → the page's `Response`, or `null` when the navigation stays on the same document (a `#hash` change) or loads nothing from the network (`about:blank`). An HTTP error such as a 404 does not throw: check `response.status()` or `response.ok()`. After a redirect the response is the final one; `response.request().redirectedFrom()` leads back through the hops
+- `waitUntil` is `"load"` (default), `"domcontentloaded"`, `"networkidle"` (load, then 500 ms with no requests running) or, for `goto` only, `"commit"`
+- `url()`, `title()`, `content()`
 - `evaluate(fnOrString, ...args)` — in the page's main world; return JSON-serialisable values
 - `locator(css | "e12" | "f1e3" | "[ref=e12]")`, `getByRole(role, { name, exact })`, `getByLabel(text)`, `getByText(text)`, `getByPlaceholder(text)`, `getByTestId(id)`
 - `frameLocator(selector)` → `FrameLocator`, `frames()` → `[{ ref, name, url }]` — see [Frames](#frames)
@@ -209,7 +211,7 @@ Each `repl` call is a fresh session. Variables do not persist between calls. Tab
 - `on(event, handler)`, `once(event, handler)`, `off(event, handler)`, `waitForEvent(event, { timeout, predicate })`, `waitForDownload()` — events are `"dialog"`, `"download"`, `"console"`, `"pageerror"`, `"request"`, `"response"`, `"requestfinished"`, `"requestfailed"` and `"websocket"`, see [Dialogs](#dialogs), [Downloads](#downloads), [Console](#console) and [Network](#network)
 - `consoleMessages()`, `pageErrors()` → the last 200 console messages and uncaught errors, including ones logged before the script asked
 - `waitForRequest(urlOrPredicate, { timeout })`, `waitForResponse(urlOrPredicate, { timeout })` — match by exact URL, glob (`"**/api/*"`), RegExp or function
-- `waitForSelector(sel, { state, timeout })`, `waitForURL(pattern)`, `waitForLoadState()`, `waitForFunction(fn)`, `waitForTimeout(ms)`
+- `waitForSelector(sel, { state, timeout })`, `waitForURL(pattern)`, `waitForLoadState("load" | "domcontentloaded" | "networkidle")`, `waitForFunction(fn)`, `waitForTimeout(ms)`
 - `screenshot({ path, type: "png" | "jpeg" | "webp", quality, fullPage, clip })` → `Buffer`
 - `pdf({ path, format, landscape, printBackground, margin, pageRanges })` → `Buffer`
 - `setViewportSize({ width, height })`, `bringToFront()`, `keyboard.press(key)`, `keyboard.type(text)`, `keyboard.insertText(text)`, `mouse.click(x, y)`
