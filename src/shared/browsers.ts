@@ -68,3 +68,22 @@ export function windowsInstallPaths(env: Record<string, string | undefined>, par
   const roots = [env.PROGRAMFILES, env["PROGRAMFILES(X86)"], env.LOCALAPPDATA].filter((root): root is string => Boolean(root));
   return roots.map((root) => [root.replace(/[\\/]+$/, ""), ...parts].join("\\"));
 }
+
+export const MAC_APPS: [string, string][] = [
+  ["chrome", "/Applications/Google Chrome.app"],
+  ["arc", "/Applications/Arc.app"],
+  ["dia", "/Applications/Dia.app"],
+  ["brave", "/Applications/Brave Browser.app"],
+  ["edge", "/Applications/Microsoft Edge.app"],
+  ["vivaldi", "/Applications/Vivaldi.app"],
+  ["chromium", "/Applications/Chromium.app"],
+];
+
+export const WINDOWS_APPS: [string, string[]][] = [
+  ["chrome", ["Google", "Chrome", "Application", "chrome.exe"]],
+  ["arc", ["Microsoft", "WindowsApps", "Arc.exe"]],
+  ["brave", ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]],
+  ["edge", ["Microsoft", "Edge", "Application", "msedge.exe"]],
+  ["vivaldi", ["Vivaldi", "Application", "vivaldi.exe"]],
+  ["chromium", ["Chromium", "Application", "chrome.exe"]],
+];

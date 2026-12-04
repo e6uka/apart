@@ -1,8 +1,11 @@
 import { execFile } from "node:child_process";
+import fs from "node:fs/promises";
 import { EventEmitter } from "node:events";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { BrowserBackend, TabEvent } from "./backend";
+import { isProfileId, lastUsedProfileDir, ProfileNames, userDataDirFromArgs, type PeerInfo } from "./profiles";
 import { browserLabel, isExtensionBrowserName, nameFromBrands, nameFromProcess } from "../shared/browsers";
 import {
   PROTOCOL_VERSION,
@@ -40,14 +43,17 @@ function run(command: string, args: string[]): Promise<string> {
   });
 }
 
-export async function identifyPeer(remotePort: number | undefined): Promise<string | null> {
+export async function identifyPeer(remotePort: number | undefined): Promise<PeerInfo | null> {
   if (!remotePort || process.platform === "win32") return null;
   const listing = await run("lsof", ["-nP", `-iTCP:${remotePort}`, "-sTCP:ESTABLISHED", "-Fp"]);
   const pids = listing.split("\n").filter((line) => line.startsWith("p")).map((line) => Number(line.slice(1))).filter((pid) => pid && pid !== process.pid);
   for (const pid of pids) {
     const executable = (await run("ps", ["-p", String(pid), "-o", "comm="])).trim();
-    const name = executable ? nameFromProcess(executable) : null;
-    if (name) return name;
+    const browser = executable ? nameFromProcess(executable) : null;
+    if (!browser) continue;
+    const userDataDir = userDataDirFromArgs((await run("ps", ["-ww", "-p", String(pid), "-o", "args="])).trim());
+    const app = process.platform === "darwin" ? executable.match(/^(.*?\.app)\//)?.[1] : await fs.readlink(`/proc/${pid}/exe`).catch(() => undefined);
+    return { browser, ...(userDataDir ? { userDataDir } : {}), ...(app ? { app } : {}) };
   }
   return null;
 }
@@ -56,7 +62,14 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
   private pending = new Map<number, Pending>();
   private nextId = 1;
 
-  constructor(readonly name: string, readonly version: string, private readonly ws: WebSocket, readonly store = false) {
+  constructor(
+    readonly name: string,
+    readonly version: string,
+    private readonly ws: WebSocket,
+    readonly store = false,
+    readonly family = name,
+    readonly profileDir?: string,
+  ) {
     super();
   }
 
@@ -125,7 +138,9 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
 }
 
 export interface BridgeOptions {
-  identify?: (remotePort: number | undefined) => Promise<string | null>;
+  identify?: (remotePort: number | undefined) => Promise<PeerInfo | null>;
+  profiles?: ProfileNames;
+  lastUsed?: (userDataDir: string) => string | undefined;
 }
 
 export class ExtensionBridge extends EventEmitter implements BrowserBackend {
@@ -134,7 +149,9 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
   private connections = new Map<string, ExtensionConnection>();
   private pingTimer: NodeJS.Timeout | null = null;
   private readonly allowedOrigins: Set<string>;
-  private readonly identify: (remotePort: number | undefined) => Promise<string | null>;
+  private readonly identify: (remotePort: number | undefined) => Promise<PeerInfo | null>;
+  private readonly lastUsed: (userDataDir: string) => string | undefined;
+  private readonly profiles: ProfileNames;
 
   constructor(
     readonly port: number,
@@ -145,6 +162,8 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     super();
     this.allowedOrigins = new Set(Array.isArray(allowedOrigins) ? allowedOrigins : [allowedOrigins]);
     this.identify = options.identify ?? identifyPeer;
+    this.profiles = options.profiles ?? new ProfileNames();
+    this.lastUsed = options.lastUsed ?? lastUsedProfileDir;
   }
 
   get connected(): boolean {
@@ -155,12 +174,19 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     return this.latest()?.version ?? null;
   }
 
-  browsers(): { name: string; version: string; store: boolean }[] {
-    return Array.from(this.connections.values()).map((connection) => ({ name: connection.name, version: connection.version, store: connection.store }));
+  browsers(): { name: string; version: string; store: boolean; family: string }[] {
+    return Array.from(this.connections.values()).map((connection) => ({ name: connection.name, version: connection.version, store: connection.store, family: connection.family }));
   }
 
   connection(name?: string): ExtensionConnection | undefined {
-    return name ? this.connections.get(name) : this.latest();
+    if (!name) return this.latest();
+    const exact = this.connections.get(name);
+    if (exact) return exact;
+    const family = Array.from(this.connections.values()).filter((connection) => connection.family === name);
+    if (family.length < 2) return family[0];
+    const withDir = family.find((connection) => connection.profileDir);
+    const lastUsed = withDir?.profileDir ? this.lastUsed(path.dirname(withDir.profileDir)) : undefined;
+    return family.find((connection) => connection.profileDir === lastUsed) ?? family.at(-1);
   }
 
   notify(message: DaemonToExt): void {
@@ -190,7 +216,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
         resolve(false);
       }, timeoutMs);
       const onConnected = (connection: ExtensionConnection) => {
-        if (name && connection.name !== name) return;
+        if (name && connection.name !== name && connection.family !== name) return;
         clearTimeout(timer);
         this.off("connected", onConnected);
         resolve(true);
@@ -273,20 +299,25 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
   }
 
   private async register(ws: WebSocket, req: IncomingMessage, hello: ExtHello): Promise<ExtensionConnection | null> {
-    const name = isExtensionBrowserName(hello.name)
-      ? hello.name
-      : (await this.identify(req.socket.remotePort).catch(() => null)) ?? nameFromBrands(hello.brands);
+    const peer = await this.peer(req, hello);
+    const chosen = isExtensionBrowserName(hello.name) ? hello.name : undefined;
+    const matched = isProfileId(hello.profile) ? await this.profiles.match(hello.profile, peer, chosen).catch(() => null) : null;
+    const name = isExtensionBrowserName(hello.name) ? hello.name : matched?.name ?? peer.browser;
     if (ws.readyState !== WebSocket.OPEN) return null;
     const previous = this.connections.get(name);
     if (previous) {
       this.connections.delete(name);
       previous.close(1012, "replaced by newer connection");
     }
-    const connection = new ExtensionConnection(name, hello.extensionVersion, ws, STORE_EXTENSION_IDS.some((id) => req.headers.origin === `chrome-extension://${id}`));
+    const connection = new ExtensionConnection(name, hello.extensionVersion, ws, STORE_EXTENSION_IDS.some((id) => req.headers.origin === `chrome-extension://${id}`), peer.browser, matched?.profileDir);
     this.connections.set(name, connection);
     ws.send(JSON.stringify({ type: "welcome", daemon: this.info, browser: name }));
     this.emit("connected", connection, hello);
     return connection;
+  }
+
+  private async peer(req: IncomingMessage, hello: ExtHello): Promise<PeerInfo> {
+    return (await this.identify(req.socket.remotePort).catch(() => null)) ?? { browser: nameFromBrands(hello.brands) };
   }
 
   private dispatch(connection: ExtensionConnection, message: ExtToDaemon): void {

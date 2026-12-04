@@ -47,7 +47,21 @@ Each run uses one browser:
 - **Your browsers** (`--browser chrome`, `--browser arc`, …): any Chromium-based browser you have added the extension to, such as Chrome, Arc, Dia, Brave or Edge, signed in as you. You can watch it work. Several can be connected at once.
 - **Headless** (`--headless`): a hidden Chrome the daemon starts itself, with its own signed-out profile in `~/.apart/headless-profile`. It needs no extension and works while your browsers are closed. The daemon talks to it over a pipe, not a network port, starts it on the first headless run and closes it after five idle minutes.
 
-The daemon names each connected browser after its app (`chrome`, `arc`, `dia`, `brave`, `edge`). To use two profiles of the same browser at once, give one its own name in that profile's extension Settings; otherwise the newest connection takes over. `apart daemon status` lists what is connected.
+The daemon names each connected browser after its app (`chrome`, `arc`, `dia`, `brave`, `edge`).
+
+Each profile runs its own copy of the extension, so with the extension added to several profiles, all of them connect at once, each named after the profile: a Chrome profile called Work is `chrome-work`, and Home is `chrome-home`. A browser with only one profile is plain `chrome`. Plain `chrome` also still works with several profiles: it means the one Chrome says you used last. Rename a profile in Chrome and its apart name follows. To pick a name yourself, such as `work`, set it in that profile's extension Settings.
+
+```bash
+apart daemon status                        # what is connected, by name
+apart repl --browser chrome-work           # one run in the Work profile
+apart config default-browser chrome-home   # make another profile the default
+```
+
+The default can also be picked in any profile's extension Settings.
+
+If the profile a run asks for isn't running, apart opens a window in that profile and waits for its extension to connect. If the profile is running but its extension hasn't reconnected yet, apart waits rather than open a second window. This works for any profile apart has seen connected before, and for profiles of a browser in its usual folder. Each profile needs the extension added once.
+
+To learn which profile a connection comes from, the extension stores a marker in its own cache storage (Chrome doesn't tell extensions their profile). The daemon finds that marker among the profile folders, reads the profile names from the browser's `Local State` file, and remembers each profile's folder in `~/.apart/profiles.json`. If it can't find the folder (a browser it doesn't know installed somewhere unusual, say), the profile is numbered instead: `chrome-2`.
 
 Runs without a flag use your default browser. `apart setup` asks for it the first time; change it later in the extension's Settings or with `apart config default-browser <name>`. Scripts in different browsers run at the same time; scripts in the same browser run one after another. Every run appears in the Activity page of each connected browser.
 
@@ -164,7 +178,7 @@ This adds `~/.local/bin/aside` as a second link to the same binary. It is never 
 
 `setup`, `doctor`, `daemon status` and `--help` use colour in a terminal. Colour is off when the output is piped, when `NO_COLOR` is set or when `TERM=dumb`; `FORCE_COLOR=1` turns it on. `repl` output never changes shape: in a terminal only its last line is coloured, and piped it is plain text, as agents see it. The designs for these screens are in [design/cli](design/cli).
 
-Logs: `~/.apart/logs/daemon.log`. Run directories: `~/.apart/runs/<timestamp>/` (the last 50 are kept). Run history: `~/.apart/history.json`. Settings: `~/.apart/config.json`. Last update check: `~/.apart/update-check.json`. Headless browser profile: `~/.apart/headless-profile/`. Set `APART_CHROME` to choose which Chrome or Chromium headless runs use, and `APART_NO_UPDATE_CHECK=1` to stop the daily update check.
+Logs: `~/.apart/logs/daemon.log`. Run directories: `~/.apart/runs/<timestamp>/` (the last 50 are kept). Run history: `~/.apart/history.json`. Settings: `~/.apart/config.json`. Last update check: `~/.apart/update-check.json`. Profile names and folders: `~/.apart/profiles.json`. Headless browser profile: `~/.apart/headless-profile/`. Set `APART_CHROME` to choose which Chrome or Chromium headless runs use, and `APART_NO_UPDATE_CHECK=1` to stop the daily update check.
 
 ## Script API
 
@@ -316,6 +330,7 @@ apart assumes the person, or agent, writing scripts is trusted, and that web pag
 - **Windows.** Named pipes are visible to every user on the machine, so the daemon picks a random pipe name each time it starts and writes it, with its process ID, to `~\.apart\daemon.pipe`, which only you can read. Windows gives other users read-only access to the pipe, which is not enough to send a script, and the daemon fails to start rather than share a pipe name someone else already created. The CLI ignores the file once the daemon that wrote it has exited.
 - **The extension link.** The daemon accepts the extension only when the WebSocket `Origin` is the pinned extension ID (`chrome-extension://omkiljjaphabkenjdljjaopfdfadjgab`). Web pages cannot set that header. A local process running as you can, and could take the extension's place to see which URLs scripts open and feed back fake results. It cannot reach your real tabs that way. Anything running as you can already read your Chrome profile, so this adds no new access, but it is the weakest link and is worth hardening (for example with Chrome native messaging) if apart grows.
 - **Tabs.** Scripts drive only tabs they opened or were explicitly given with `attachBrowserTab`. Opened tabs stay open when the script ends (closed with `keep-tabs` off); tabs a script is still using close when the daemon disconnects.
+- **Profiles.** To name profiles, the daemon reads the browser's `Local State` file (profile names and which was used last) and the first kilobyte of cache entries in each profile folder, looking for the extension's own marker. It reads nothing else from your profiles, and keeps only names, folder paths and the browser's app path. It opens a browser only when a run asks for a profile that isn't connected.
 - **Headless.** The headless browser uses its own profile, never yours, and is controlled over a pipe to the daemon, so no debugging port is opened. Cookies set during headless runs stay in `~/.apart/headless-profile` between runs; delete that folder to sign out of everything there.
 - **Files.** Scripts see a filesystem view confined to their run directory. Paths are resolved through symlinks before the check.
 - **The script sandbox is not a security boundary.** Scripts run in a `node:vm` context with no `require`, `process` or Node built-ins. That prevents accidents, not determined escapes. Do not run scripts you would not run with `node` yourself.

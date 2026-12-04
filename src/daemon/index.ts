@@ -4,16 +4,18 @@ import net from "node:net";
 import path from "node:path";
 import type { BrowserBackend } from "./backend";
 import { ExtensionBridge, type ExtensionConnection } from "./bridge";
+import { openBrowser, profileOpen, ProfileNames } from "./profiles";
 import { HeadlessBrowser } from "./headless";
 import { RunHistory } from "./history";
 import { runScript } from "./runner";
 import { browserLabel } from "../shared/browsers";
 import { isBrowser, isHeadless, readConfig, writeConfig } from "../shared/config";
 import { refreshUpdateCheck } from "../shared/update";
-import { APART_HOME, HEADLESS_PROFILE_DIR, HISTORY_PATH, IS_WINDOWS, LOG_DIR, PID_PATH, PIPE_RECORD_PATH, RUNS_DIR, SOCKET_DIR, SOCKET_PATH, daemonEndpoint, newPipeName, parsePipeRecord } from "../shared/paths";
+import { APART_HOME, HEADLESS_PROFILE_DIR, HISTORY_PATH, IS_WINDOWS, LOG_DIR, PID_PATH, PIPE_RECORD_PATH, PROFILES_PATH, RUNS_DIR, SOCKET_DIR, SOCKET_PATH, daemonEndpoint, newPipeName, parsePipeRecord } from "../shared/paths";
 import { allowedExtensionOrigins, cleanAgent, STORE_URL, cleanPid, type CliMessage, type CliRequest, type DaemonStatus, type ExtHello, type RunRecord } from "../shared/protocol";
 
 const EXTENSION_WAIT_MS = 20000;
+const OPEN_PROFILE_GRACE_MS = 5000;
 const DEFAULT_SCRIPT_TIMEOUT_MS = 120000;
 const MAX_SCRIPT_TIMEOUT_MS = 10 * 60 * 1000;
 const KEEP_RUNS = 50;
@@ -88,12 +90,13 @@ export async function runDaemon(options: { port: number; version: string; checkU
   process.on("unhandledRejection", (reason) => log(`unhandled rejection: ${reason instanceof Error ? reason.stack ?? reason.message : String(reason)}`));
   process.on("uncaughtException", (error) => log(`uncaught exception: ${error.stack ?? error.message}`));
 
-  const bridge = new ExtensionBridge(options.port, allowedExtensionOrigins(), { version: options.version, pid: process.pid, port: options.port });
+  const profiles = new ProfileNames(PROFILES_PATH);
+  const bridge = new ExtensionBridge(options.port, allowedExtensionOrigins(), { version: options.version, pid: process.pid, port: options.port }, { profiles });
   const history = new RunHistory(HISTORY_PATH);
   let config = await readConfig();
   const headless = new HeadlessBrowser({ profileDir: HEADLESS_PROFILE_DIR, log });
   let latestVersion: string | null = null;
-  const configMessage = () => ({ type: "config" as const, defaultBrowser: config.defaultBrowser, keepTabs: config.keepTabs, overlay: config.overlay, browsers: bridge.browsers().map((item) => item.name), latestVersion });
+  const configMessage = () => ({ type: "config" as const, defaultBrowser: config.defaultBrowser, keepTabs: config.keepTabs, overlay: config.overlay, browsers: bridge.browsers().map((item) => item.name), families: Array.from(new Set(bridge.browsers().map((item) => item.family))), latestVersion });
   const announceConfig = async (): Promise<void> => {
     config = await readConfig();
     bridge.notify(configMessage());
@@ -193,7 +196,19 @@ export async function runDaemon(options: { port: number; version: string; checkU
       }
       backend = headless;
     } else {
+      let opened = false;
+      if (!bridge.connection(browser)) {
+        const launch = await profiles.launchTarget(browser).catch(() => null);
+        if (launch && !(await bridge.waitForConnection(OPEN_PROFILE_GRACE_MS, browser)) && !(await profileOpen(launch))) {
+          opened = await openBrowser(launch);
+          log(opened ? `opened ${browser} (${launch.app} ${launch.args.join(" ")})` : `could not open ${browser} with ${launch.app}`);
+        }
+      }
       target = (await bridge.waitForConnection(EXTENSION_WAIT_MS, browser)) ? bridge.connection(browser) : undefined;
+      if (!target && opened) {
+        write(socket, { type: "done", ok: false, error: `apart opened ${browserLabel(browser)}, but its extension did not connect. Make sure the apart extension is added to that profile and turned on.`, elapsedMs: 0, runDir });
+        return;
+      }
       if (!target) {
         const others = bridge.browsers().map((item) => item.name);
         const hint = others.length
