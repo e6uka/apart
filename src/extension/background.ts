@@ -1,5 +1,5 @@
 import { isReleaseVersion } from "../shared/version";
-import { DEFAULT_PORT, PROTOCOL_VERSION, mergeRuns, type CompletedDownload, type DaemonToExt, type ExtRequest, type ExtToDaemon, type RunBrowser, type RunRecord, type TabInfo } from "../shared/protocol";
+import { DEFAULT_PORT, PROFILE_CACHE_NAME, PROFILE_MARKER_PREFIX, PROTOCOL_VERSION, mergeRuns, type CompletedDownload, type DaemonToExt, type ExtRequest, type ExtToDaemon, type RunBrowser, type RunRecord, type TabInfo } from "../shared/protocol";
 
 const ALARM_NAME = "apart-reconnect";
 const GROUP_TITLE = "apart";
@@ -122,6 +122,27 @@ function recordRuns(incoming: RunRecord[]): Promise<void> {
 async function chosenName(): Promise<string | undefined> {
   const { browserName } = await chrome.storage.local.get("browserName");
   return typeof browserName === "string" && browserName ? browserName : undefined;
+}
+
+let profileIdPromise: Promise<string> | null = null;
+
+function profileId(): Promise<string> {
+  profileIdPromise ??= (async () => {
+    const { profileId: stored } = await chrome.storage.local.get("profileId");
+    if (typeof stored === "string" && /^[0-9a-f]{32}$/.test(stored)) return stored;
+    const created = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) => byte.toString(16).padStart(2, "0")).join("");
+    await chrome.storage.local.set({ profileId: created });
+    return created;
+  })();
+  return profileIdPromise;
+}
+
+async function markedProfileId(): Promise<string> {
+  const id = await profileId();
+  const cache = await caches.open(PROFILE_CACHE_NAME).catch(() => null);
+  const marker = `${PROFILE_MARKER_PREFIX}${id}`;
+  if (cache && !(await cache.match(marker).catch(() => undefined))) await cache.put(marker, new Response("")).catch(() => undefined);
+  return id;
 }
 
 function brands(): string[] {
@@ -391,7 +412,7 @@ async function handleMessage(ws: WebSocket, message: DaemonToExt): Promise<void>
     } else if (message.type === "run-started") await chrome.storage.local.set({ current: message.run });
     else if (message.type === "run-finished") await recordRuns([message.run]);
     else if (message.type === "history") await recordRuns(message.runs);
-    else if (message.type === "config") await chrome.storage.local.set({ defaultBrowser: message.defaultBrowser, keepTabs: message.keepTabs === true, overlay: typeof message.overlay === "boolean" ? message.overlay : null, browsers: message.browsers ?? null, latestVersion: isReleaseVersion(message.latestVersion) ? message.latestVersion : null });
+    else if (message.type === "config") await chrome.storage.local.set({ defaultBrowser: message.defaultBrowser, keepTabs: message.keepTabs === true, overlay: typeof message.overlay === "boolean" ? message.overlay : null, browsers: message.browsers ?? null, families: message.families ?? null, latestVersion: isReleaseVersion(message.latestVersion) ? message.latestVersion : null });
     else if (message.type === "run-ended") await chrome.storage.local.set({ current: null });
     return;
   }
@@ -457,13 +478,14 @@ async function openSocket(): Promise<void> {
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`);
   socket = ws;
   ws.onopen = () => {
-    void Promise.all([historyClearedAt(), chosenName()]).then(([clearedAt, name]) => {
+    void Promise.all([historyClearedAt(), chosenName(), markedProfileId().catch(() => undefined)]).then(([clearedAt, name, profile]) => {
       ws.send(JSON.stringify({
         type: "hello",
         version: PROTOCOL_VERSION,
         extensionVersion: chrome.runtime.getManifest().version,
         brands: brands(),
         ...(name ? { name } : {}),
+        ...(profile ? { profile } : {}),
         ...(clearedAt ? { historyClearedAt: clearedAt } : {}),
       }));
     });

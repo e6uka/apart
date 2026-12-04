@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { findChrome } from "../daemon/headless";
-import { browserLabel, HEADLESS, windowsInstallPaths } from "../shared/browsers";
+import { browserLabel, HEADLESS, MAC_APPS, WINDOWS_APPS, windowsInstallPaths } from "../shared/browsers";
 import { isBrowser, readConfig, writeConfig } from "../shared/config";
 import { APART_HOME, HEADLESS_PROFILE_DIR, IS_WINDOWS, LOG_DIR, daemonEndpoint } from "../shared/paths";
 import { createStyle, extensionsPage, formatUptime, MARK, tilde, type Style } from "./style";
@@ -630,7 +630,7 @@ async function commandDoctor(flags: Map<string, string | true>): Promise<number>
       if (advice) browsers.checks.push({ label: browserLabel(item.name), ...advice });
       else browsers.checks.push({ status: "ok", label: browserLabel(item.name), detail: `extension ${item.version}` });
     }
-    const defaultConnected = config.defaultBrowser === HEADLESS || status.browsers.some((item) => item.name === config.defaultBrowser);
+    const defaultConnected = config.defaultBrowser === HEADLESS || status.browsers.some((item) => item.name === config.defaultBrowser || item.family === config.defaultBrowser);
     if (status.browsers.length === 0 && config.defaultBrowser === HEADLESS) {
       browsers.checks.push({ status: "info", label: "Your browsers", detail: "none connected; only needed for --browser runs", fix: loadSteps("chrome") });
     } else if (!defaultConnected) {
@@ -695,25 +695,6 @@ async function findOnPath(command: string): Promise<string | null> {
   return null;
 }
 
-const MAC_APPS: [string, string][] = [
-  ["chrome", "/Applications/Google Chrome.app"],
-  ["arc", "/Applications/Arc.app"],
-  ["dia", "/Applications/Dia.app"],
-  ["brave", "/Applications/Brave Browser.app"],
-  ["edge", "/Applications/Microsoft Edge.app"],
-  ["vivaldi", "/Applications/Vivaldi.app"],
-  ["chromium", "/Applications/Chromium.app"],
-];
-
-const WINDOWS_APPS: [string, string[]][] = [
-  ["chrome", ["Google", "Chrome", "Application", "chrome.exe"]],
-  ["arc", ["Microsoft", "WindowsApps", "Arc.exe"]],
-  ["brave", ["BraveSoftware", "Brave-Browser", "Application", "brave.exe"]],
-  ["edge", ["Microsoft", "Edge", "Application", "msedge.exe"]],
-  ["vivaldi", ["Vivaldi", "Application", "vivaldi.exe"]],
-  ["chromium", ["Chromium", "Application", "chrome.exe"]],
-];
-
 function installedBrowsers(): [string, string][] {
   if (process.platform === "darwin") return MAC_APPS.filter(([, app]) => existsSync(app));
   if (!IS_WINDOWS) return [];
@@ -763,7 +744,7 @@ async function waitForBrowser(browser: string, port: number, style: Style): Prom
   let frame = 0;
   try {
     while (!skipped && Date.now() < deadline) {
-      const found = (await daemonStatus())?.browsers.find((item) => item.name === browser);
+      const found = (await daemonStatus())?.browsers.find((item) => item.name === browser || item.family === browser);
       if (found) return found;
       for (let tick = 0; tick < 10 && !skipped; tick++) {
         if (animate) process.stdout.write(`\r${style.accent(frames[frame++ % frames.length])} ${message}`);
@@ -822,7 +803,7 @@ async function commandSetup(flags: Map<string, string | true>): Promise<number> 
     console.log(steps("chrome").join("\n"));
     if (RUNS_FROM_CHECKOUT) console.log(`     ${dim("In Arc use arc://extensions, in Dia dia://extensions")}`);
   } else {
-    const connected = (await daemonStatus())?.browsers.find((item) => item.name === current);
+    const connected = (await daemonStatus())?.browsers.find((item) => item.name === current || item.family === current);
     let result: ConnectResult | undefined = connected;
     if (!connected) {
       console.log(bold(`Add the extension to ${browserLabel(current)}, once`));

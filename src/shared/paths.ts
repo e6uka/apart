@@ -12,6 +12,7 @@ export const APART_HOME = process.env.APART_HOME
   : path.join(os.homedir(), ".apart");
 export const PID_PATH = path.join(APART_HOME, "daemon.pid");
 export const PIPE_RECORD_PATH = path.join(APART_HOME, "daemon.pipe");
+export const PROFILES_PATH = path.join(APART_HOME, "profiles.json");
 export const LOG_DIR = path.join(APART_HOME, "logs");
 export const RUNS_DIR = path.join(APART_HOME, "runs");
 export const HISTORY_PATH = path.join(APART_HOME, "history.json");
