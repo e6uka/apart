@@ -466,10 +466,19 @@ const tabStateRestored = (async () => {
   await closeCreatedTabs();
 })().catch(() => undefined);
 
+let settingsGeneration = 0;
+
 async function openSocket(): Promise<void> {
   await tabStateRestored;
-  const port = await getPort();
-  if (!(await daemonAnswers(port))) {
+  let port: number;
+  let answers: boolean;
+  let generation: number;
+  do {
+    generation = settingsGeneration;
+    port = await getPort();
+    answers = await daemonAnswers(port);
+  } while (generation !== settingsGeneration);
+  if (!answers) {
     void chrome.storage.local.set({ current: null });
     scheduleRetry();
     await setStatus("disconnected", `No daemon answered on port ${port}.`);
@@ -514,6 +523,7 @@ async function openSocket(): Promise<void> {
 }
 
 function reconnect(): void {
+  settingsGeneration += 1;
   replaced = false;
   if (socket) {
     const current = socket;
