@@ -1,6 +1,6 @@
 import { HEADLESS, isExtensionBrowserName } from "../shared/browsers";
 import { DEFAULT_PORT, type RunBrowser } from "../shared/protocol";
-import { bindStatusActions, browserLabel, connectionState, escapeHtml, icon, onStateChange, readState, renderStatusCard, type ExtensionState } from "./ui/common";
+import { bindStatusActions, browserLabel, connectionState, createSetting, errorText, escapeHtml, icon, onStateChange, readState, renderStatusCard, setBusy, type ExtensionState } from "./ui/common";
 
 const statusRoot = document.getElementById("status") as HTMLElement;
 const form = document.getElementById("port-form") as HTMLFormElement;
@@ -22,14 +22,23 @@ const overlayMessage = document.getElementById("overlay-message") as HTMLParagra
 const overlayInput = overlayChoices.querySelector<HTMLInputElement>("input[name=overlay]")!;
 
 let portLoaded = false;
+let portDirty = false;
 let pendingBrowser: RunBrowser | null = null;
 let shownChoices = "";
 let nameLoaded = false;
 let pendingName: string | null = null;
 let nameSavedAt = 0;
+let lastState: ExtensionState | null = null;
+
+const NOT_CONNECTED = "Could not save: apart is not connected. Check the connection above and try again.";
 
 function savedLabel(browser: RunBrowser): string {
   return browser === HEADLESS ? "headless Chrome" : browserLabel(browser);
+}
+
+function isLive(state: ExtensionState): boolean {
+  const kind = connectionState(state);
+  return kind === "connected" || kind === "running";
 }
 
 function choiceDescription(name: string, state: ExtensionState): string {
@@ -41,11 +50,26 @@ function choiceDescription(name: string, state: ExtensionState): string {
 
 function renderBrowserChoices(state: ExtensionState): void {
   const names = Array.from(new Set([...(state.browsers ?? []), ...(state.defaultBrowser ? [state.defaultBrowser] : []), HEADLESS]));
-  const key = JSON.stringify([names, state.browser, state.browsers]);
+  const key = JSON.stringify([names, state.browser, state.browsers, state.families]);
   if (key !== shownChoices) {
     shownChoices = key;
     browserList.innerHTML = names.map((name) => `<label class="choice"><input type="radio" name="browser" value="${escapeHtml(name)}"><span><strong>${escapeHtml(browserLabel(name))}</strong><span>${escapeHtml(choiceDescription(name, state))}</span><code>--browser ${escapeHtml(name)}</code></span></label>`).join("");
   }
+}
+
+const nameSetting = createSetting({
+  message: nameMessage,
+  field: nameInput,
+  button: nameForm.querySelector<HTMLButtonElement>("button[type=submit]")!,
+  confirmMs: 10000,
+  timeoutText: "apart did not confirm the new name. Check the connection above, then try again.",
+  onTimeout: () => {
+    pendingName = null;
+  },
+});
+
+function savedNameText(browser: string): string {
+  return `Saved. Scripts reach this browser with --browser ${browser}.`;
 }
 
 function renderName(state: ExtensionState): void {
@@ -54,40 +78,43 @@ function renderName(state: ExtensionState): void {
     nameLoaded = true;
   }
   nameInput.placeholder = !state.browserName && state.browser ? `automatic: ${state.browser}` : "automatic";
+  if (nameSetting.phase() !== "confirming" || pendingName === null) return;
   const reconnected = (state.status?.at ?? 0) > nameSavedAt && connectionState(state) !== "disconnected";
-  if (pendingName !== null && reconnected && state.browser && (!pendingName || state.browser === pendingName)) {
-    nameMessage.className = "message ok";
-    nameMessage.textContent = `Saved. Scripts reach this browser with --browser ${state.browser}.`;
-    pendingName = null;
+  if (!reconnected || !state.browser) return;
+  if (!pendingName || state.browser === pendingName) {
+    nameSetting.ok(savedNameText(state.browser));
+  } else {
+    nameInput.value = state.browser;
+    nameSetting.ok(`Saved, but apart named this browser ${state.browser} instead of ${pendingName}. ${savedNameText(state.browser)}`);
   }
+  pendingName = null;
 }
 
 nameForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (nameSetting.busy()) return;
   const value = nameInput.value.trim().toLowerCase();
-  if (value && (!isExtensionBrowserName(value))) {
-    nameInput.setAttribute("aria-invalid", "true");
-    nameMessage.className = "message error";
-    nameMessage.textContent = value === HEADLESS ? "headless is taken by apart's own browser. Choose another name." : "Use up to 32 lowercase letters, digits and hyphens, starting with a letter or digit.";
-    nameInput.focus();
+  if (value && !isExtensionBrowserName(value)) {
+    nameSetting.invalid(value === HEADLESS ? "headless is taken by apart's own browser. Choose another name." : "Use up to 32 lowercase letters, digits and hyphens, starting with a letter or digit.");
     return;
   }
-  nameInput.removeAttribute("aria-invalid");
   nameInput.value = value;
+  if (lastState && value === (lastState.browserName ?? "")) {
+    pendingName = null;
+    nameSetting.ok(lastState.browser ? savedNameText(lastState.browser) : "Saved. It is already set to this name.");
+    return;
+  }
   pendingName = value;
   nameSavedAt = Date.now();
-  nameMessage.className = "message";
-  nameMessage.textContent = "Saving and reconnecting…";
+  nameSetting.confirming("Saving and reconnecting…");
   try {
     if (value) await chrome.storage.local.set({ browserName: value });
     else await chrome.storage.local.remove("browserName");
   } catch (error) {
     pendingName = null;
-    nameMessage.className = "message error";
-    nameMessage.textContent = `Could not save: ${error instanceof Error ? error.message : String(error)}`;
+    nameSetting.error(errorText("Could not save", error));
   }
 });
-let pendingTimer: number | undefined;
 
 interface ToggleSetting {
   choices: HTMLFieldSetElement;
@@ -99,57 +126,50 @@ interface ToggleSetting {
   command: string;
 }
 
-function bindToggle(setting: ToggleSetting): (state: ExtensionState) => void {
+function bindToggle(config: ToggleSetting): (state: ExtensionState) => void {
   let pending: boolean | null = null;
-  let timer: number | undefined;
-  const { choices, input, message } = setting;
+  const { choices, input } = config;
+  const setting = createSetting({
+    message: config.message,
+    timeoutText: `apart did not confirm the change. Try again, or run ${config.command} in your terminal.`,
+    onTimeout: () => {
+      pending = null;
+      void render();
+    },
+  });
   const fail = (text: string) => {
     pending = null;
-    message.className = "message error";
-    message.textContent = text;
+    setting.error(text);
     void render();
   };
   input.addEventListener("change", async () => {
     const value = input.checked;
     pending = value;
-    message.className = "message";
-    message.textContent = "Saving…";
+    setting.saving();
     try {
-      const response = await chrome.runtime.sendMessage(setting.send(value));
+      const response = await chrome.runtime.sendMessage(config.send(value));
       if (!response?.ok) {
-        fail("Could not save: apart is not connected. Check the connection above and try again.");
+        fail(NOT_CONNECTED);
         return;
       }
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        if (pending === value) fail(`apart did not confirm the change. Try again, or run ${setting.command} in your terminal.`);
-      }, 5000);
+      setting.confirming();
     } catch (error) {
-      fail(`Could not save: ${error instanceof Error ? error.message : String(error)}`);
+      fail(errorText("Could not save", error));
     }
   });
   return (state) => {
-    const live = connectionState(state) === "connected" || connectionState(state) === "running";
-    const current = setting.read(state);
-    if (pending !== null && current === pending) {
-      window.clearTimeout(timer);
-      message.className = "message ok";
-      message.textContent = setting.saved(pending);
+    const live = isLive(state);
+    const current = config.read(state);
+    if (setting.phase() === "confirming" && pending !== null && current === pending) {
+      setting.ok(config.saved(pending));
       pending = null;
     }
-    if (pending !== null) return;
+    if (setting.busy()) return;
     choices.disabled = !live || current === null;
     input.checked = current === true;
-    if (!live) {
-      message.className = "message";
-      message.textContent = `Connect apart to change this here, or run ${setting.command} in your terminal.`;
-    } else if (current === null) {
-      message.className = "message";
-      message.textContent = "This apart version cannot change it from here. Update apart, then run apart daemon restart.";
-    } else if (message.classList.contains("error") || !message.classList.contains("ok")) {
-      message.className = "message";
-      message.textContent = "";
-    }
+    if (!live) setting.rest(`Connect apart to change this here, or run ${config.command} in your terminal.`);
+    else if (current === null) setting.rest("This apart version cannot change it from here. Update apart, then run apart daemon restart.");
+    else setting.rest("");
   };
 }
 
@@ -173,142 +193,177 @@ const renderOverlay = bindToggle({
   command: "apart config overlay on|off",
 });
 
+const browserSetting = createSetting({
+  message: browserMessage,
+  timeoutText: "apart did not confirm the change. Try again, or run apart config default-browser in your terminal.",
+  onTimeout: () => {
+    pendingBrowser = null;
+    void render();
+  },
+});
+
 function renderBrowser(state: ExtensionState): void {
-  const live = connectionState(state) === "connected" || connectionState(state) === "running";
-  if (pendingBrowser && state.defaultBrowser === pendingBrowser) {
-    window.clearTimeout(pendingTimer);
-    browserMessage.className = "message ok";
-    browserMessage.textContent = `Saved. Runs now use ${savedLabel(pendingBrowser)} unless they ask for another browser.`;
+  const live = isLive(state);
+  if (browserSetting.phase() === "confirming" && pendingBrowser && state.defaultBrowser === pendingBrowser) {
+    browserSetting.ok(`Saved. Runs now use ${savedLabel(pendingBrowser)} unless they ask for another browser.`);
     pendingBrowser = null;
   }
-  if (pendingBrowser) return;
+  if (browserSetting.busy()) return;
   renderBrowserChoices(state);
   browserChoices.disabled = !live || state.defaultBrowser === null;
   browserChoices.querySelectorAll<HTMLInputElement>("input[name=browser]").forEach((input) => {
     input.checked = input.value === state.defaultBrowser;
   });
-  if (!live) {
-    browserMessage.className = "message";
-    browserMessage.textContent = "Connect apart to change this here, or run apart config default-browser <name> in your terminal.";
-  } else if (state.defaultBrowser === null) {
-    browserMessage.className = "message";
-    browserMessage.textContent = "This apart version cannot change it from here. Update apart, then run apart daemon restart.";
-  } else if (browserMessage.classList.contains("error") || !browserMessage.classList.contains("ok")) {
-    browserMessage.className = "message";
-    browserMessage.textContent = "";
-  }
+  if (!live) browserSetting.rest("Connect apart to change this here, or run apart config default-browser <name> in your terminal.");
+  else if (state.defaultBrowser === null) browserSetting.rest("This apart version cannot change it from here. Update apart, then run apart daemon restart.");
+  else browserSetting.rest("");
 }
 
 browserChoices.addEventListener("change", async (event) => {
   const browser = (event.target as HTMLInputElement).value as RunBrowser;
   pendingBrowser = browser;
-  browserMessage.className = "message";
-  browserMessage.textContent = "Saving…";
+  browserSetting.saving();
   const fail = (text: string) => {
     pendingBrowser = null;
-    browserMessage.className = "message error";
-    browserMessage.textContent = text;
+    browserSetting.error(text);
     void render();
   };
   try {
     const response = await chrome.runtime.sendMessage({ type: "apart:set-default-browser", browser });
     if (!response?.ok) {
-      fail("Could not save: apart is not connected. Check the connection above and try again.");
+      fail(NOT_CONNECTED);
       return;
     }
-    window.clearTimeout(pendingTimer);
-    pendingTimer = window.setTimeout(() => {
-      if (pendingBrowser === browser) fail("apart did not confirm the change. Try again, or run apart config default-browser in your terminal.");
-    }, 5000);
+    browserSetting.confirming();
   } catch (error) {
-    fail(`Could not save: ${error instanceof Error ? error.message : String(error)}`);
+    fail(errorText("Could not save", error));
   }
+});
+
+type ClearPhase = "idle" | "confirming" | "clearing" | "error";
+
+let clearPhase: ClearPhase = "idle";
+let clearNote = "";
+let clearCount = 0;
+
+function paintClearRow(): void {
+  if (clearPhase === "confirming" || clearPhase === "clearing") {
+    const working = clearPhase === "clearing";
+    clearRow.innerHTML = `<span class="message" role="alert">${working ? "Deleting…" : `Delete ${clearCount} saved run${clearCount === 1 ? "" : "s"}? This cannot be undone.`}</span>
+      <button class="button danger" type="button" id="clear-confirm"${working ? ' disabled aria-busy="true"' : ""}>Delete</button>
+      <button class="button" type="button" id="clear-cancel"${working ? " disabled" : ""}>Cancel</button>`;
+    return;
+  }
+  clearRow.innerHTML = `<button class="button danger" type="button" id="clear">${icon("trash")}<span>Clear activity history</span></button><span class="message" id="clear-message" role="alert"></span>`;
+  refreshClearRow();
+}
+
+function refreshClearRow(): void {
+  if (clearPhase !== "idle" && clearPhase !== "error") return;
+  const runs = lastState?.runs.length ?? 0;
+  const button = clearRow.querySelector<HTMLButtonElement>("#clear");
+  if (button) button.disabled = runs === 0;
+  const message = clearRow.querySelector<HTMLElement>("#clear-message");
+  if (!message) return;
+  message.className = clearPhase === "error" ? "message error" : "message";
+  message.textContent = clearNote || (runs === 0 ? "No history yet." : `${runs} run${runs === 1 ? "" : "s"} saved.`);
+}
+
+function setClearPhase(next: ClearPhase, note = ""): void {
+  clearPhase = next;
+  clearNote = note;
+  paintClearRow();
+}
+
+clearRow.addEventListener("click", async (event) => {
+  const button = (event.target as HTMLElement).closest("button");
+  if (!button || button.disabled) return;
+  if (button.id === "clear") {
+    try {
+      const { runs } = await chrome.storage.local.get("runs");
+      clearCount = Array.isArray(runs) ? runs.length : 0;
+      setClearPhase("confirming");
+      clearRow.querySelector<HTMLButtonElement>("#clear-cancel")?.focus();
+    } catch (error) {
+      setClearPhase("error", errorText("Could not read the history", error));
+    }
+  } else if (button.id === "clear-cancel") {
+    setClearPhase("idle");
+    clearRow.querySelector<HTMLButtonElement>("#clear")?.focus();
+  } else if (button.id === "clear-confirm") {
+    setClearPhase("clearing");
+    try {
+      await chrome.storage.local.set({ runs: [], historyClearedAt: Date.now() });
+      setClearPhase("idle", "History cleared.");
+    } catch (error) {
+      setClearPhase("error", errorText("Could not clear the history", error));
+    }
+    clearRow.querySelector<HTMLButtonElement>("#clear")?.focus();
+  }
+});
+
+const portSetting = createSetting({
+  message: portMessage,
+  field: portInput,
+  button: saveButton,
+  timeoutText: "",
 });
 
 async function render(): Promise<void> {
   try {
     const state = await readState();
+    lastState = state;
     renderStatusCard(statusRoot, state);
     renderBrowser(state);
     renderTabs(state);
     renderOverlay(state);
     renderName(state);
     if (!portLoaded) {
-      portInput.value = String(state.port ?? DEFAULT_PORT);
+      if (!portDirty) portInput.value = String(state.port ?? DEFAULT_PORT);
       portInput.disabled = false;
-      saveButton.disabled = false;
+      setBusy(saveButton, false);
       portLoaded = true;
     }
-    if (!clearRow.dataset.confirming) {
-      const button = clearRow.querySelector<HTMLButtonElement>("#clear");
-      if (button) button.disabled = state.runs.length === 0;
-      const clearMessage = document.getElementById("clear-message");
-      if (clearMessage) clearMessage.textContent = state.runs.length === 0 ? "No history yet." : `${state.runs.length} run${state.runs.length === 1 ? "" : "s"} saved.`;
-    }
+    refreshClearRow();
   } catch (error) {
-    statusRoot.innerHTML = `<div class="notice error"><strong>Could not read apart's data</strong>${escapeHtml(error instanceof Error ? error.message : String(error))}</div>`;
+    statusRoot.innerHTML = `<div class="notice error"><strong>Could not read apart's data</strong>${escapeHtml(error instanceof Error ? error.message : String(error))}<div class="status-actions"><button class="button" type="button" data-retry>${icon("refresh")}<span>Try again</span></button></div></div>`;
+    if (!portLoaded) {
+      if (!portInput.value) portInput.value = String(DEFAULT_PORT);
+      portInput.disabled = false;
+      setBusy(saveButton, false);
+    }
   }
 }
+
+statusRoot.addEventListener("click", (event) => {
+  if ((event.target as HTMLElement).closest("[data-retry]")) void render();
+});
+
+portInput.addEventListener("input", () => {
+  portDirty = true;
+});
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
+  if (portSetting.busy()) return;
   const raw = portInput.value.trim();
   const port = Number(raw);
   if (!/^\d+$/.test(raw) || port < 1024 || port > 65535) {
-    portInput.setAttribute("aria-invalid", "true");
-    portMessage.className = "message error";
-    portMessage.textContent = "Enter a whole number between 1024 and 65535.";
-    portInput.focus();
+    portSetting.invalid("Enter a whole number between 1024 and 65535.");
     return;
   }
-  portInput.removeAttribute("aria-invalid");
-  saveButton.disabled = true;
-  portMessage.className = "message";
-  portMessage.textContent = "Saving…";
+  portSetting.saving();
   try {
     await chrome.storage.local.set({ port });
-    portMessage.className = "message ok";
-    portMessage.textContent = port === DEFAULT_PORT
+    portSetting.ok(port === DEFAULT_PORT
       ? "Saved. apart uses its usual port."
-      : `Saved. Start the daemon on the same port: apart daemon restart --port ${port}`;
+      : `Saved. Start the daemon on the same port: apart daemon restart --port ${port}`);
   } catch (error) {
-    portMessage.className = "message error";
-    portMessage.textContent = `Could not save: ${error instanceof Error ? error.message : String(error)}`;
-  } finally {
-    saveButton.disabled = false;
+    portSetting.error(errorText("Could not save", error));
   }
 });
 
-function resetClearRow(): void {
-  delete clearRow.dataset.confirming;
-  clearRow.innerHTML = `<button class="button danger" type="button" id="clear">${icon("trash")}<span>Clear activity history</span></button><span class="message" id="clear-message" aria-live="polite"></span>`;
-}
-
-clearRow.addEventListener("click", async (event) => {
-  const button = (event.target as HTMLElement).closest("button");
-  if (!button) return;
-  if (button.id === "clear") {
-    const { runs } = await chrome.storage.local.get("runs");
-    const count = Array.isArray(runs) ? runs.length : 0;
-    clearRow.dataset.confirming = "1";
-    clearRow.innerHTML = `<span class="message">Delete ${count} saved run${count === 1 ? "" : "s"}? This cannot be undone.</span>
-      <button class="button danger" type="button" id="clear-confirm">Delete</button>
-      <button class="button" type="button" id="clear-cancel">Cancel</button>`;
-    clearRow.querySelector<HTMLButtonElement>("#clear-cancel")?.focus();
-  } else if (button.id === "clear-cancel") {
-    resetClearRow();
-    await render();
-    clearRow.querySelector<HTMLButtonElement>("#clear")?.focus();
-  } else if (button.id === "clear-confirm") {
-    await chrome.storage.local.set({ runs: [], historyClearedAt: Date.now() });
-    resetClearRow();
-    await render();
-    const message = document.getElementById("clear-message");
-    if (message) message.textContent = "History cleared.";
-  }
-});
-
-resetClearRow();
+paintClearRow();
 bindStatusActions(statusRoot);
 onStateChange(() => void render());
 void render();
