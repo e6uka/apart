@@ -94,7 +94,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
   process.on("uncaughtException", (error) => log(`uncaught exception: ${error.stack ?? error.message}`));
 
   const profiles = new ProfileNames(PROFILES_PATH);
-  const bridge = new ExtensionBridge(options.port, allowedExtensionOrigins(), { version: options.version, pid: process.pid, port: options.port }, { profiles });
+  const bridge = new ExtensionBridge(options.port, allowedExtensionOrigins(), { version: options.version, pid: process.pid, port: options.port }, { profiles, log });
   const history = new RunHistory(HISTORY_PATH);
   let config = await readConfig();
   const headless = new HeadlessBrowser({ profileDir: HEADLESS_PROFILE_DIR, log });
