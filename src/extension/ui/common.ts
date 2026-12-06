@@ -83,10 +83,12 @@ export async function readState(): Promise<ExtensionState> {
 }
 
 export function connectionState(state: ExtensionState): ConnectionState {
-  const raw = state.status?.state;
-  if (raw === "connected") return state.current ? "running" : "connected";
-  if (raw === "rejected" || raw === "replaced") return raw;
-  return "disconnected";
+  switch (state.status?.state) {
+    case "connected": return state.current ? "running" : "connected";
+    case "rejected": return "rejected";
+    case "replaced": return "replaced";
+    default: return "disconnected";
+  }
 }
 
 export function onStateChange(listener: () => void): void {
@@ -161,9 +163,43 @@ const COPY: Record<ConnectionState, { tab: string; title: string; body: string }
   replaced: { tab: "Elsewhere", title: "Name taken elsewhere", body: "Another browser or profile connected with this same name and took over. Give this one a different name below to use both, or check again to take it back here." },
 };
 
+interface StatusCardView {
+  kind: ConnectionState | null;
+  checking: boolean;
+  hint: string;
+}
+
+const statusViews = new WeakMap<HTMLElement, StatusCardView>();
+
+function statusView(root: HTMLElement): StatusCardView {
+  let view = statusViews.get(root);
+  if (!view) {
+    view = { kind: null, checking: false, hint: "" };
+    statusViews.set(root, view);
+  }
+  return view;
+}
+
+export function setBusy(button: HTMLButtonElement | null | undefined, busy: boolean): void {
+  if (!button) return;
+  button.disabled = busy;
+  if (busy) button.setAttribute("aria-busy", "true");
+  else button.removeAttribute("aria-busy");
+}
+
+function applyStatusView(root: HTMLElement): void {
+  const view = statusView(root);
+  setBusy(root.querySelector<HTMLButtonElement>("[data-action=connect]"), view.checking);
+  const hint = root.querySelector<HTMLElement>(".status-hint");
+  if (hint && view.hint) hint.textContent = view.hint;
+}
+
 export function renderStatusCard(root: HTMLElement, state: ExtensionState, options: { compact?: boolean } = {}): void {
-  const kind: ConnectionState = state.status === null && state.daemon === null && root.dataset.state === undefined ? "loading" : connectionState(state);
-  const previous = root.dataset.state;
+  const view = statusView(root);
+  const kind: ConnectionState = state.status === null && state.daemon === null && view.kind === null ? "loading" : connectionState(state);
+  const previous = view.kind ?? undefined;
+  if (previous !== kind) view.hint = "";
+  view.kind = kind;
   const copy = kind === "running" && state.keepTabs === false
     ? { ...COPY.running, body: "Tabs it opens appear in the pink apart group and close when it finishes." }
     : COPY[kind];
@@ -192,6 +228,7 @@ export function renderStatusCard(root: HTMLElement, state: ExtensionState, optio
     <h2 class="status-title">${copy.title}</h2>
     <p class="status-body">${copy.body}</p>
     ${extra}`;
+  applyStatusView(root);
 }
 
 function copyCommand(command: string): string {
@@ -213,7 +250,6 @@ export function bindStatusActions(root: HTMLElement): void {
   root.addEventListener("click", async (event) => {
     const target = (event.target as HTMLElement).closest("button");
     if (!target) return;
-    const hint = root.querySelector<HTMLElement>(".status-hint");
     if (target.dataset.copy) {
       const label = target.querySelector("span");
       try {
@@ -226,20 +262,110 @@ export function bindStatusActions(root: HTMLElement): void {
       return;
     }
     if (target.dataset.action === "connect") {
-      target.setAttribute("disabled", "");
-      if (hint) hint.textContent = "Checking…";
+      const view = statusView(root);
+      if (view.checking) return;
+      view.checking = true;
+      view.hint = "Checking…";
+      applyStatusView(root);
       try {
         await chrome.runtime.sendMessage({ type: "apart:connect" });
         await new Promise((resolve) => setTimeout(resolve, 1200));
         const state = await readState();
-        if (hint && connectionState(state) === "disconnected") hint.textContent = "Still not reachable. Is apart running in your terminal?";
+        view.hint = connectionState(state) === "disconnected" ? "Still not reachable. Is apart running in your terminal?" : "";
       } catch {
-        if (hint) hint.textContent = "Could not reach the extension's background page. Reload the extension and try again.";
+        view.hint = "Could not reach the extension's background page. Reload the extension and try again.";
       } finally {
-        target.removeAttribute("disabled");
+        view.checking = false;
+        applyStatusView(root);
       }
     }
   });
+}
+
+export type SettingPhase = "idle" | "saving" | "confirming" | "ok" | "error";
+
+export interface SettingConfig {
+  message: HTMLElement;
+  field?: HTMLInputElement;
+  button?: HTMLButtonElement;
+  confirmMs?: number;
+  timeoutText: string;
+  onTimeout?: () => void;
+}
+
+export interface Setting {
+  phase: () => SettingPhase;
+  busy: () => boolean;
+  rest: (text: string) => void;
+  saving: (text?: string) => void;
+  confirming: (text?: string) => void;
+  ok: (text: string) => void;
+  error: (text: string) => void;
+  invalid: (text: string, more?: number) => void;
+}
+
+export function errorText(prefix: string, error: unknown): string {
+  return `${prefix}: ${error instanceof Error ? error.message : String(error)}`;
+}
+
+export function createSetting(config: SettingConfig): Setting {
+  const { message, field, button } = config;
+  let phase: SettingPhase = "idle";
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let detail: HTMLElement | null = null;
+  const label = field ? field.closest("form")?.querySelector<HTMLElement>(`label[for="${field.id}"]`) ?? null : null;
+  message.setAttribute("role", "alert");
+  message.removeAttribute("aria-live");
+
+  const markValid = () => {
+    field?.removeAttribute("aria-invalid");
+    field?.removeAttribute("aria-describedby");
+    label?.style.removeProperty("color");
+    detail?.remove();
+    detail = null;
+  };
+
+  const show = (next: SettingPhase, text: string) => {
+    clearTimeout(timer);
+    timer = undefined;
+    phase = next;
+    message.className = next === "ok" || next === "error" ? `message ${next}` : "message";
+    message.textContent = text;
+    setBusy(button, next === "saving" || next === "confirming");
+    markValid();
+  };
+
+  return {
+    phase: () => phase,
+    busy: () => phase === "saving" || phase === "confirming",
+    rest(text) {
+      if (phase === "saving" || phase === "confirming") return;
+      if ((phase === "ok" || phase === "error") && text === "") return;
+      show("idle", text);
+    },
+    saving: (text = "Saving…") => show("saving", text),
+    confirming(text = "Saving…") {
+      show("confirming", text);
+      timer = setTimeout(() => {
+        if (phase !== "confirming") return;
+        show("error", config.timeoutText);
+        config.onTimeout?.();
+      }, config.confirmMs ?? 5000);
+    },
+    ok: (text) => show("ok", text),
+    error: (text) => show("error", text),
+    invalid(text, more = 0) {
+      show("error", more > 0 ? `${text} ${more} more field${more === 1 ? "" : "s"} need${more === 1 ? "s" : ""} fixing.` : text);
+      if (!field) return;
+      detail ??= Object.assign(document.createElement("span"), { className: "visually-hidden", id: `${field.id}-error` });
+      detail.textContent = text;
+      field.after(detail);
+      field.setAttribute("aria-invalid", "true");
+      field.setAttribute("aria-describedby", detail.id);
+      label?.style.setProperty("color", "var(--error)");
+      field.focus();
+    },
+  };
 }
 
 export function openExtensionPage(path: string): void {
