@@ -76,6 +76,7 @@ function renderBrowserOptions(names: string[]): void {
 let runs: RunRecord[] = [];
 let loadState: "loading" | "ready" | "error" = "loading";
 let loadError = "";
+const loadingMarkup = document.getElementById("list")!.innerHTML;
 
 function haystack(run: RunRecord): string {
   return [
@@ -152,7 +153,11 @@ function renderRun(run: RunRecord): string {
 }
 
 function renderList(): void {
-  if (loadState === "loading") return;
+  if (loadState === "loading") {
+    list.setAttribute("aria-busy", "true");
+    list.innerHTML = loadingMarkup;
+    return;
+  }
   list.removeAttribute("aria-busy");
   if (loadState === "error") {
     listMeta.textContent = "";
@@ -291,6 +296,10 @@ document.addEventListener("click", (event) => {
 });
 
 async function load(): Promise<void> {
+  if (loadState === "error") {
+    loadState = "loading";
+    renderList();
+  }
   try {
     const state = await readState();
     runs = state.runs;

@@ -346,6 +346,7 @@ function show(): void {
 function detach(): void {
   disarmAll();
   parts?.pill.classList.remove("passthrough");
+  parts?.root.querySelectorAll(".ripple").forEach((ripple) => ripple.remove());
   resetCursor();
   parts?.host.remove();
 }
