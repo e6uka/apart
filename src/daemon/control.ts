@@ -1,4 +1,4 @@
-import { StateMachine } from "./state-helpers";
+import { StateMachine } from "../shared/async";
 
 export const MAX_PAUSE_MS = 15 * 60 * 1000;
 
@@ -21,7 +21,7 @@ type Listener = (paused: boolean) => void;
 type RunState = "running" | "paused" | "ended";
 
 export class RunControl {
-  private readonly phase = new StateMachine<RunState>("running", { running: ["paused", "ended"], paused: ["running", "ended"], ended: [] });
+  private readonly phase = new StateMachine<RunState>("running", { allowed: { running: ["paused", "ended"], paused: ["running", "ended"], ended: [] } });
   private pausedAt: number | null = null;
   private pauser: unknown = null;
   private pausedTotal = 0;

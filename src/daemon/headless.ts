@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { BrowserBackend, TabEvent } from "./backend";
-import { KeyedMemo, PendingRequests } from "./lifecycle-helpers";
+import { KeyedMemo, PendingRequests } from "../shared/async";
 import { windowsInstallPaths } from "../shared/browsers";
 import type { ExtRequestMethod, TabInfo } from "../shared/protocol";
 

@@ -6,7 +6,7 @@ import type { BrowserBackend } from "./backend";
 import { ExtensionBridge, type ExtensionConnection } from "./bridge";
 import { openBrowser, profileOpen, ProfileNames } from "./profiles";
 import { HeadlessBrowser } from "./headless";
-import { singleFlight } from "./lifecycle-helpers";
+import { SingleFlight } from "../shared/async";
 import { RunHistory } from "./history";
 import { runScript } from "./runner";
 import { browserLabel } from "../shared/browsers";
@@ -103,7 +103,8 @@ export async function runDaemon(options: { port: number; version: string; checkU
   let server: net.Server | null = null;
   let wroteEndpoint = false;
   let wrotePid = false;
-  const cleanup = singleFlight(async (): Promise<void> => {
+  const cleanupFlight = new SingleFlight<"cleanup", void>();
+  const cleanup = () => cleanupFlight.run("cleanup", async (): Promise<void> => {
     phase = "stopping";
     log("shutting down");
     if (server?.listening) server.close();

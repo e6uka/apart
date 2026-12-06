@@ -8,7 +8,7 @@ import type { CompletedDownload } from "../shared/protocol";
 import { diffTrees } from "./diff";
 import { keyDescriptor } from "./keys";
 import { RunControl } from "./control";
-import { BoundedSet, Epochs, SerialQueue, SingleFlight, WaiterSet, withTimeout } from "./page-helpers";
+import { BoundedSet, Epochs, FailableWaiters, SerialQueue, SingleFlight, withTimeout } from "../shared/async";
 import { CONSOLE_EVENTS, NETWORK_ENABLE_PARAMS, NETWORK_EVENTS, requestMatcher, Watcher, type ConsoleMessage, type Request as NetworkRequest, type Response as NetworkResponse, type WatchEvent } from "./watch";
 
 export type Ownership = "owned" | "borrowed";
@@ -347,8 +347,8 @@ export class Page {
   private watchReady: Promise<void> = Promise.resolve();
   private watchQueue = new SerialQueue();
   private consoleReaders = 0;
-  private loadWaiters = new WaiterSet<LoadWaiter>();
-  private abortWaiters = new WaiterSet<{ fail: (error: Error) => void }>();
+  private loadWaiters = new FailableWaiters<LoadWaiter>();
+  private abortWaiters = new FailableWaiters<{ fail: (error: Error) => void }>();
   private mainLoaderId: string | null = null;
   private readonly unsubscribe: () => void;
 

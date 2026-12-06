@@ -4,7 +4,8 @@ import { existsSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { readTextIfExists, singleFlight } from "./lifecycle-helpers";
+import { SingleFlight } from "../shared/async";
+import { readTextIfExists } from "../shared/files";
 import { processAlive } from "../shared/paths";
 import { PROFILE_CACHE_NAME, PROFILE_MARKER_PREFIX } from "../shared/protocol";
 import { isExtensionBrowserName, MAC_APPS, WINDOWS_APPS, windowsInstallPaths } from "../shared/browsers";
@@ -218,10 +219,11 @@ export class ProfileNames {
   constructor(private readonly file: string | null = null, options: ProfileNamesOptions = {}) {
     this.locate = options.locate ?? locateProfile;
     this.retryMs = options.retryMs ?? RETRY_LOCATE_MS;
-    this.load = singleFlight(() => this.refresh());
+    this.load = () => this.loads.run("load", () => this.refresh());
   }
 
   private readonly load: () => Promise<Map<string, Entry>>;
+  private readonly loads = new SingleFlight<"load", Map<string, Entry>>();
 
   async match(profile: string, peer: PeerInfo, chosen?: string): Promise<ProfileMatch> {
     const userDataDir = peer.userDataDir ?? defaultUserDataDir(peer.browser) ?? undefined;

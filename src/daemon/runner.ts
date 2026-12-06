@@ -7,7 +7,7 @@ import { RunControl } from "./control";
 import { Page, type Ownership } from "./page";
 import { MAX_URLS_PER_RUN, sanitizeUrl, type TabInfo } from "../shared/protocol";
 import { processAlive } from "../shared/paths";
-import { singleFlight, StateMachine } from "./state-helpers";
+import { SingleFlight, StateMachine } from "../shared/async";
 
 export interface RunOptions {
   code: string;
@@ -84,17 +84,17 @@ class Session {
   page: Page | null = null;
   readonly abort = new AbortController();
 
-  private readonly phase = new StateMachine<"running" | "stopping" | "closed">("running", { running: ["stopping", "closed"], stopping: ["closed"], closed: [] });
+  private readonly phase = new StateMachine<"running" | "stopping" | "closed">("running", { allowed: { running: ["stopping", "closed"], stopping: ["closed"], closed: [] } });
   private freedDone = false;
-  private readonly freeOnce = singleFlight<string, void>();
-  private readonly attaching = singleFlight<string, Page>();
+  private readonly freeOnce = new SingleFlight<string, void>();
+  private readonly attaching = new SingleFlight<string, Page>();
 
   constructor(private readonly bridge: BrowserBackend, private readonly runDir: string, private readonly log: (text: string) => void = () => undefined, private readonly agent?: string, private readonly agentPid?: number, readonly control = new RunControl(), private readonly overlay = true) {}
 
   freeTabsOfEndedAgents(): Promise<void> {
     if (this.bridge.headless) return Promise.resolve();
     if (this.freedDone) return Promise.resolve();
-    return this.freeOnce("free", async () => {
+    return this.freeOnce.run("free", async () => {
       const tabs = await this.bridge.listTabs();
       const tabIds = tabs.filter((tab) => tab.agent && tab.agentPid && !processAlive(tab.agentPid)).map((tab) => tab.tabId);
       if (tabIds.length) await this.bridge.request("tabs.disown", { tabIds });
@@ -161,7 +161,7 @@ class Session {
       this.page = existing;
       return existing;
     }
-    return this.attaching(String(targetId), async () => {
+    return this.attaching.run(String(targetId), async () => {
       await this.freeTabsOfEndedAgents();
       this.assertActive();
       const info = (await this.bridge.listTabs()).find((tab) => String(tab.tabId) === String(targetId));

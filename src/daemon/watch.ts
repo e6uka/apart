@@ -1,5 +1,5 @@
 import util from "node:util";
-import { BoundedMap, deferred, pushBounded, StateMachine } from "./state-helpers";
+import { BoundedMap, deferred, pushBounded, StateMachine } from "../shared/async";
 
 type Send = <T = Record<string, any>>(method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<T>;
 type Emit = (event: WatchEvent, value: unknown) => void;
@@ -184,7 +184,7 @@ export class ConsoleMessage {
 type RequestPhase = "pending" | "responded" | "finished" | "failed";
 
 export class Request {
-  private readonly phase = new StateMachine<RequestPhase>("pending", { pending: ["responded", "finished", "failed"], responded: ["finished", "failed"], finished: [], failed: [] });
+  private readonly phase = new StateMachine<RequestPhase>("pending", { allowed: { pending: ["responded", "finished", "failed"], responded: ["finished", "failed"], finished: [], failed: [] } });
   private extraHeaders: Record<string, string> | null = null;
   private answer: Response | null = null;
   private failed: { errorText: string } | null = null;

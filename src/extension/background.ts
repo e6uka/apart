@@ -1,4 +1,5 @@
-import { SerialQueue, SerialStore, SingleFlight, StateMachine, WaiterSet } from "./worker-helpers";
+import { SerialQueue, SingleFlight, StateMachine, TimedWaiters } from "../shared/async";
+import { SerialStore } from "./worker-helpers";
 import { isReleaseVersion } from "../shared/version";
 import { DEFAULT_PORT, PROFILE_CACHE_NAME, PROFILE_MARKER_PREFIX, PROTOCOL_VERSION, mergeRuns, type CompletedDownload, type DaemonToExt, type ExtRequest, type ExtToDaemon, type RunBrowser, type RunRecord, type TabInfo } from "../shared/protocol";
 
@@ -21,11 +22,11 @@ const TABS_KEY = "tabRecords";
 const REPLACED_KEY = "replaced";
 const STATUS_FOR_STATE: Partial<Record<ConnState, string>> = { welcomed: "connected", backoff: "disconnected", replaced: "replaced", rejected: "rejected" };
 
-const conn = new StateMachine<ConnState>("idle", (next, previous, detail) => {
+const conn = new StateMachine<ConnState>("idle", { onEnter: (next, previous, detail) => {
   if ((previous === "replaced") !== (next === "replaced")) void chrome.storage.session.set({ [REPLACED_KEY]: next === "replaced" }).catch(() => undefined);
   const status = STATUS_FOR_STATE[next];
   if (status) void setStatus(status, detail).catch(() => undefined);
-});
+} });
 
 type TabKind = "created" | "reused" | "kept" | "foreign";
 type DebuggerState = "none" | "attaching" | "attached";
@@ -83,7 +84,7 @@ function readTabRecord(value: unknown): [number, TabRecord] | null {
 const RECENT_DOWNLOAD_MS = 120000;
 type DownloadOutcome = CompletedDownload | { error: string };
 const recentDownloads: { at: number; urls: string[]; result: DownloadOutcome }[] = [];
-const downloadWaiters = new WaiterSet<string, DownloadOutcome>();
+const downloadWaiters = new TimedWaiters<string, DownloadOutcome>();
 
 function downloadResult(item: chrome.downloads.DownloadItem): DownloadOutcome {
   if (item.state === "interrupted") return { error: `Download failed: ${item.error ?? "interrupted"}` };

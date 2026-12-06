@@ -5,7 +5,8 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { BrowserBackend, TabEvent } from "./backend";
-import { PendingRequests, safeEmit } from "./lifecycle-helpers";
+import { PendingRequests } from "../shared/async";
+import { safeEmit } from "./events";
 import { isProfileId, lastUsedProfileDir, ProfileNames, userDataDirFromArgs, type PeerInfo } from "./profiles";
 import { browserLabel, isExtensionBrowserName, nameFromBrands, nameFromProcess } from "../shared/browsers";
 import {

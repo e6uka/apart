@@ -1,6 +1,7 @@
 import fs from "node:fs/promises";
 import { mergeRuns, RUN_HISTORY_LIMIT, type RunRecord } from "../shared/protocol";
-import { readJsonIfExists, saveThenAssign } from "./state-helpers";
+import { saveThenAssign } from "../shared/async";
+import { readJsonIfExists } from "../shared/files";
 
 export class RunHistory {
   private runs: RunRecord[] | null = null;
