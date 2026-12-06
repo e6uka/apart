@@ -10,6 +10,8 @@ import { findChrome } from "../daemon/headless";
 import { browserLabel, HEADLESS, MAC_APPS, WINDOWS_APPS, windowsInstallPaths } from "../shared/browsers";
 import { isBrowser, readConfig, writeConfig } from "../shared/config";
 import { APART_HOME, HEADLESS_PROFILE_DIR, IS_WINDOWS, LOG_DIR, daemonEndpoint } from "../shared/paths";
+import { acquireLock, type Lock } from "./lock";
+import { pollUntil } from "./poll";
 import { createStyle, extensionsPage, formatUptime, MARK, tilde, type Style } from "./style";
 import { DEFAULT_PORT, STORE_URL, cleanAgent, cleanPid, type CliMessage, type CliRequest, type DaemonStatus } from "../shared/protocol";
 import { PACKAGE_NAME, UPDATE_CHECK_INTERVAL_MS, fetchLatestVersion, installerFor, readUpdateCheck, refreshUpdateCheck, updateChecksOff, writeUpdateCheck, type UpdateCheck } from "../shared/update";
@@ -24,6 +26,7 @@ const EXTENSION_DIR = path.join(DIST_DIR, "extension");
 const RUNS_FROM_CHECKOUT = existsSync(path.join(DIST_DIR, "..", ".git"));
 const GSTACK_LINK = path.join(os.homedir(), ".local", "bin", "aside");
 const DAEMON_START_TIMEOUT_MS = 8000;
+const DAEMON_LOCK = path.join(APART_HOME, "daemon-start.lock");
 
 function help(style: Style = createStyle()): string {
   const { accent, bold, dim } = style;
@@ -261,32 +264,45 @@ async function replaceOutdatedDaemon(): Promise<void> {
     return;
   }
   await talk(socket, { type: "stop", pid: status.pid }, (message) => message.type === "stopping" || message.type === "ok");
-  const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const current = await daemonStatus();
-    if (!current || current.pid !== status.pid) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
+  const exited = await daemonExited(status.pid);
+  if (!exited) {
+    process.stderr.write(`apart: the background daemon (pid ${status.pid}, ${status.version ?? "an older version"}) did not stop within ${DAEMON_START_TIMEOUT_MS / 1000}s, so this ${VERSION} command is using it. Run \`apart daemon restart\` to replace it.\n`);
+    return;
   }
   process.stderr.write(`apart: restarted the background daemon (it was running ${status.version ?? "an older version"}, this is ${VERSION})\n`);
 }
 
+async function daemonExited(pid: number): Promise<boolean> {
+  const result = await pollUntil(async () => {
+    const current = await daemonStatus();
+    return !current || current.pid !== pid;
+  }, { timeoutMs: DAEMON_START_TIMEOUT_MS, intervalMs: 100 });
+  return result.done;
+}
+
 async function ensureDaemon(port: number): Promise<net.Socket> {
   await replaceOutdatedDaemon();
-  try {
-    return await connectSocket();
-  } catch {
-    await spawnDaemon(port);
-  }
-  const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
-  let lastError: unknown;
-  while (Date.now() < deadline) {
+  let lock: Lock | null = null;
+  let spawned = false;
+  const result = await pollUntil(async () => {
     try {
       return await connectSocket();
     } catch (error) {
-      lastError = error;
-      await new Promise((resolve) => setTimeout(resolve, 200));
+      if (spawned) throw error;
+      await fs.mkdir(APART_HOME, { recursive: true });
+      lock ??= await acquireLock(DAEMON_LOCK);
+      if (!lock) throw error;
+      try {
+        return await connectSocket();
+      } catch {
+        spawned = true;
+        await spawnDaemon(port);
+        throw error;
+      }
     }
-  }
+  }, { timeoutMs: DAEMON_START_TIMEOUT_MS, intervalMs: 200 }).finally(() => lock?.release());
+  if (result.done) return result.value;
+  const lastError = result.lastError;
   const logPath = path.join(LOG_DIR, "daemon.log");
   const lastLine = (await fs.readFile(logPath, "utf8").catch(() => "")).trim().split("\n").pop() ?? "";
   const failure = lastLine.match(/startup failed: (.*)$/)?.[1];
@@ -306,7 +322,15 @@ function talk(socket: net.Socket, request: CliRequest, onMessage: (message: CliM
         buffer = buffer.slice(newline + 1);
         newline = buffer.indexOf("\n");
         if (!line) continue;
-        if (onMessage(JSON.parse(line) as CliMessage) === true) {
+        let message: CliMessage;
+        try {
+          message = JSON.parse(line) as CliMessage;
+        } catch {
+          socket.destroy();
+          reject(new Error("the apart daemon sent a reply this command could not read; run apart daemon restart"));
+          return;
+        }
+        if (onMessage(message) === true) {
           socket.end();
           resolve();
           return;
@@ -393,12 +417,7 @@ async function commandRepl(positional: string[], flags: Map<string, string | tru
 }
 
 async function waitForDaemonExit(pid: number): Promise<void> {
-  const deadline = Date.now() + DAEMON_START_TIMEOUT_MS;
-  while (Date.now() < deadline) {
-    const current = await daemonStatus();
-    if (!current || current.pid !== pid) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+  await daemonExited(pid);
 }
 
 async function commandDaemon(positional: string[], flags: Map<string, string | true>): Promise<number> {
@@ -736,22 +755,25 @@ async function waitForBrowser(browser: string, port: number, style: Style): Prom
   const message = `Waiting for ${browserLabel(browser)} to connect  ${style.dim("Ctrl+C to skip")}`;
   if (!animate) console.log(message);
   let skipped = false;
+  let frame = 0;
   const onInterrupt = () => {
     skipped = true;
   };
-  process.on("SIGINT", onInterrupt);
-  const deadline = Date.now() + 5 * 60_000;
-  let frame = 0;
   try {
-    while (!skipped && Date.now() < deadline) {
-      const found = (await daemonStatus())?.browsers.find((item) => item.name === browser || item.family === browser);
-      if (found) return found;
-      for (let tick = 0; tick < 10 && !skipped; tick++) {
-        if (animate) process.stdout.write(`\r${style.accent(frames[frame++ % frames.length])} ${message}`);
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    }
-    return skipped ? "skipped" : "timeout";
+    process.on("SIGINT", onInterrupt);
+    const result = await pollUntil(async () => (await daemonStatus())?.browsers.find((item) => item.name === browser || item.family === browser), {
+      timeoutMs: 5 * 60_000,
+      intervalMs: 1000,
+      stop: () => skipped,
+      wait: async () => {
+        for (let tick = 0; tick < 10 && !skipped; tick++) {
+          if (animate) process.stdout.write(`\r${style.accent(frames[frame++ % frames.length])} ${message}`);
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+      },
+    });
+    if (result.done) return result.value;
+    return result.stopped ? "skipped" : "timeout";
   } finally {
     process.off("SIGINT", onInterrupt);
     if (animate) process.stdout.write("\r\x1b[2K");
