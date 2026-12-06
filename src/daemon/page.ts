@@ -897,6 +897,7 @@ export class Page {
 
   async gate(): Promise<boolean> {
     if (this.phase !== "live") throw new Error(`Tab ${this.targetId} is closed`);
+    await this.watchReady;
     return this.control.gate();
   }
 
