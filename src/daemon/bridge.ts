@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type Server } from "node:http";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { BrowserBackend, TabEvent } from "./backend";
+import { PendingRequests, safeEmit } from "./lifecycle-helpers";
 import { isProfileId, lastUsedProfileDir, ProfileNames, userDataDirFromArgs, type PeerInfo } from "./profiles";
 import { browserLabel, isExtensionBrowserName, nameFromBrands, nameFromProcess } from "../shared/browsers";
 import {
@@ -24,7 +25,7 @@ const PING_INTERVAL_MS = 20000;
 const REQUEST_TIMEOUT_MS = 60000;
 const IDENTIFY_TIMEOUT_MS = 2000;
 
-type Pending = { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };
+type SocketState = "awaiting-hello" | "registering" | "registered" | "closed";
 
 export type { TabEvent } from "./backend";
 
@@ -59,8 +60,8 @@ export async function identifyPeer(remotePort: number | undefined): Promise<Peer
 }
 
 export class ExtensionConnection extends EventEmitter implements BrowserBackend {
-  private pending = new Map<number, Pending>();
-  private nextId = 1;
+  private pending = new PendingRequests();
+  private ended = false;
 
   constructor(
     readonly name: string,
@@ -69,6 +70,7 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
     readonly store = false,
     readonly family = name,
     readonly profileDir?: string,
+    readonly sequence = 0,
   ) {
     super();
   }
@@ -83,15 +85,11 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
 
   async request<T = unknown>(method: ExtRequestMethod, params?: Record<string, unknown>, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     if (!this.connected) throw new ExtensionNotConnectedError(this.name);
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`${browserLabel(this.name)} did not answer ${method} in time`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
-      this.send({ id, method, params });
-    });
+    return this.pending.start(
+      timeoutMs,
+      () => new Error(`${browserLabel(this.name)} did not answer ${method} in time`),
+      (id) => this.send({ id, method, params }),
+    ) as Promise<T>;
   }
 
   listTabs(): Promise<TabInfo[]> {
@@ -106,12 +104,8 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
 
   handle(message: ExtToDaemon): void {
     if ("id" in message) {
-      const pending = this.pending.get(message.id);
-      if (!pending) return;
-      this.pending.delete(message.id);
-      clearTimeout(pending.timer);
-      if (message.ok) pending.resolve(message.result);
-      else pending.reject(new Error(message.error ?? "extension request failed"));
+      if (message.ok) this.pending.resolve(message.id, message.result);
+      else this.pending.reject(message.id, new Error(message.error ?? "extension request failed"));
       return;
     }
     if (message.type === "event") this.emit(`tab:${message.tabId}`, { method: message.method, params: message.params, sessionId: message.sessionId });
@@ -129,11 +123,14 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
   }
 
   fail(error: Error): void {
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(error);
-    }
-    this.pending.clear();
+    this.pending.rejectAll(error);
+  }
+
+  end(error: Error): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.fail(error);
+    this.detachAll();
   }
 }
 
@@ -141,6 +138,7 @@ export interface BridgeOptions {
   identify?: (remotePort: number | undefined) => Promise<PeerInfo | null>;
   profiles?: ProfileNames;
   lastUsed?: (userDataDir: string) => string | undefined;
+  log?: (message: string) => void;
 }
 
 export class ExtensionBridge extends EventEmitter implements BrowserBackend {
@@ -148,6 +146,9 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
   private wss: WebSocketServer | null = null;
   private connections = new Map<string, ExtensionConnection>();
   private pingTimer: NodeJS.Timeout | null = null;
+  private closed = false;
+  private helloCount = 0;
+  private readonly log: (message: string) => void;
   private readonly allowedOrigins: Set<string>;
   private readonly identify: (remotePort: number | undefined) => Promise<PeerInfo | null>;
   private readonly lastUsed: (userDataDir: string) => string | undefined;
@@ -164,6 +165,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     this.identify = options.identify ?? identifyPeer;
     this.profiles = options.profiles ?? new ProfileNames();
     this.lastUsed = options.lastUsed ?? lastUsedProfileDir;
+    this.log = options.log ?? (() => undefined);
   }
 
   get connected(): boolean {
@@ -194,6 +196,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
   }
 
   async listen(): Promise<void> {
+    this.closed = false;
     this.http = createServer((_req, res) => {
       res.statusCode = 404;
       res.end();
@@ -242,9 +245,10 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
   }
 
   close(): void {
+    this.closed = true;
     if (this.pingTimer) clearInterval(this.pingTimer);
     for (const connection of this.connections.values()) {
-      connection.fail(new Error("daemon shutting down"));
+      connection.end(new Error("daemon shutting down"));
       connection.close(1001, "daemon shutting down");
     }
     this.connections.clear();
@@ -256,14 +260,24 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     return Array.from(this.connections.values()).pop();
   }
 
+  private publish(event: string, ...args: unknown[]): void {
+    safeEmit(this, event, args, (error) => this.log(`a "${event}" listener failed: ${error instanceof Error ? error.message : String(error)}`));
+  }
+
   private accept(ws: WebSocket, req: IncomingMessage): void {
+    if (this.closed) {
+      ws.close(1001, "daemon shutting down");
+      return;
+    }
     if (!req.headers.origin || !this.allowedOrigins.has(req.headers.origin)) {
       ws.close(4003, "origin not allowed");
       return;
     }
-    let ready: Promise<ExtensionConnection | null> | null = null;
+    let state: SocketState = "awaiting-hello";
+    let connection: ExtensionConnection | null = null;
+    const queued: ExtToDaemon[] = [];
     const helloTimer = setTimeout(() => {
-      if (!ready) ws.close(4001, "hello timeout");
+      if (state === "awaiting-hello") ws.close(4001, "hello timeout");
     }, HELLO_TIMEOUT_MS);
     ws.on("message", (data) => {
       let message: ExtToDaemon;
@@ -273,46 +287,66 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
         return;
       }
       if (!message || typeof message !== "object") return;
-      if (!ready) {
+      if (state === "awaiting-hello") {
         if (!("type" in message) || message.type !== "hello" || message.version !== PROTOCOL_VERSION) {
           ws.close(4001, "bad hello");
           return;
         }
         clearTimeout(helloTimer);
-        ready = this.register(ws, req, message);
+        state = "registering";
+        this.register(ws, req, message, ++this.helloCount).then((registered) => {
+          if (state !== "registering") return;
+          connection = registered;
+          state = registered ? "registered" : "closed";
+          if (registered) for (const next of queued.splice(0)) this.dispatch(registered, next);
+        }, (error) => {
+          this.log(`could not register an extension connection: ${error instanceof Error ? error.message : String(error)}`);
+          state = "closed";
+          ws.close(1011, "registration failed");
+        });
         return;
       }
-      void ready.then((connection) => connection && this.dispatch(connection, message));
+      if (state === "registering") queued.push(message);
+      else if (state === "registered" && connection) this.dispatch(connection, message);
     });
     ws.on("close", () => {
       clearTimeout(helloTimer);
-      void ready?.then((connection) => {
-        if (!connection) return;
-        connection.fail(new Error(`${browserLabel(connection.name)} disconnected`));
-        connection.detachAll();
-        if (this.connections.get(connection.name) !== connection) return;
-        this.connections.delete(connection.name);
-        this.emit("disconnected", connection);
-      });
+      const ended = connection;
+      state = "closed";
+      queued.length = 0;
+      if (!ended) return;
+      ended.end(new Error(`${browserLabel(ended.name)} disconnected`));
+      if (this.connections.get(ended.name) !== ended) return;
+      this.connections.delete(ended.name);
+      this.publish("disconnected", ended);
     });
     ws.on("error", () => {});
   }
 
-  private async register(ws: WebSocket, req: IncomingMessage, hello: ExtHello): Promise<ExtensionConnection | null> {
+  private async register(ws: WebSocket, req: IncomingMessage, hello: ExtHello, sequence: number): Promise<ExtensionConnection | null> {
     const peer = await this.peer(req, hello);
     const chosen = isExtensionBrowserName(hello.name) ? hello.name : undefined;
     const matched = isProfileId(hello.profile) ? await this.profiles.match(hello.profile, peer, chosen).catch(() => null) : null;
     const name = isExtensionBrowserName(hello.name) ? hello.name : matched?.name ?? peer.browser;
+    if (this.closed) {
+      ws.close(1001, "daemon shutting down");
+      return null;
+    }
     if (ws.readyState !== WebSocket.OPEN) return null;
     const previous = this.connections.get(name);
+    if (previous && previous.sequence > sequence) {
+      ws.close(1012, "replaced by newer connection");
+      return null;
+    }
+    const connection = new ExtensionConnection(name, hello.extensionVersion, ws, STORE_EXTENSION_IDS.some((id) => req.headers.origin === `chrome-extension://${id}`), peer.browser, matched?.profileDir, sequence);
+    ws.send(JSON.stringify({ type: "welcome", daemon: this.info, browser: name }));
     if (previous) {
       this.connections.delete(name);
+      previous.end(new Error("replaced by newer connection"));
       previous.close(1012, "replaced by newer connection");
     }
-    const connection = new ExtensionConnection(name, hello.extensionVersion, ws, STORE_EXTENSION_IDS.some((id) => req.headers.origin === `chrome-extension://${id}`), peer.browser, matched?.profileDir);
     this.connections.set(name, connection);
-    ws.send(JSON.stringify({ type: "welcome", daemon: this.info, browser: name }));
-    this.emit("connected", connection, hello);
+    this.publish("connected", connection, hello);
     return connection;
   }
 
@@ -323,19 +357,19 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
   private dispatch(connection: ExtensionConnection, message: ExtToDaemon): void {
     if ("type" in message && !("id" in message)) {
       if (message.type === "clear-history") {
-        this.emit("clear-history", message.before);
+        this.publish("clear-history", message.before);
         return;
       }
       if (message.type === "set-default-browser") {
-        this.emit("set-default-browser", message.browser);
+        this.publish("set-default-browser", message.browser);
         return;
       }
       if (message.type === "set-keep-tabs") {
-        this.emit("set-keep-tabs", message.keep);
+        this.publish("set-keep-tabs", message.keep);
         return;
       }
       if (message.type === "set-overlay") {
-        this.emit("set-overlay", message.show);
+        this.publish("set-overlay", message.show);
         return;
       }
     }
