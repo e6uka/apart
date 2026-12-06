@@ -34,7 +34,7 @@
           <legend class="visually-hidden">Default browser</legend>
           <div class="choices" id="browser-list"></div>
         </fieldset>
-        <p class="message" id="browser-message" aria-live="polite"></p>
+        <p class="message" id="browser-message" role="alert"></p>
       </form>
     </section>
 
@@ -43,11 +43,11 @@
       <p>Scripts pick a browser by name, as in <code>apart repl --browser arc</code>. apart names each browser after the app, and each profile after its name in the browser, such as <code>chrome-work</code>. Set your own name here to use that instead.</p>
       <form class="panel field" id="name-form" novalidate>
         <label for="browser-name">Name</label>
+        <p class="message" id="name-message" role="alert"></p>
         <div class="field-row">
-          <input class="input port-input" id="browser-name" name="browser-name" autocomplete="off" spellcheck="false" placeholder="automatic" aria-describedby="name-message">
+          <input class="input port-input" id="browser-name" name="browser-name" autocomplete="off" spellcheck="false" placeholder="automatic">
           <button class="button primary" type="submit">Save</button>
         </div>
-        <p class="message" id="name-message" aria-live="polite"></p>
       </form>
     </section>
 
@@ -59,7 +59,7 @@
           <legend class="visually-hidden">When a script ends</legend>
           <label class="choice"><input type="checkbox" name="keep-tabs"><span><strong>Leave its tabs open</strong><span>They stay in the pink apart group, with apart no longer controlling them, so you can look around.</span></span></label>
         </fieldset>
-        <p class="message" id="tabs-message" aria-live="polite"></p>
+        <p class="message" id="tabs-message" role="alert"></p>
       </form>
     </section>
 
@@ -71,7 +71,7 @@
           <legend class="visually-hidden">While a script runs</legend>
           <label class="choice"><input type="checkbox" name="overlay"><span><strong>Show that apart is working</strong><span>The tab glows at the edges, shows apart's cursor and has a Take over button so you can pause the run. Turning it off also removes Take over, and sites can no longer see an apart element in the page.</span></span></label>
         </fieldset>
-        <p class="message" id="overlay-message" aria-live="polite"></p>
+        <p class="message" id="overlay-message" role="alert"></p>
       </form>
     </section>
 
@@ -90,11 +90,11 @@
       <p>Change this only if something else on your computer already uses port 27170.</p>
       <form class="panel field" id="port-form" novalidate>
         <label for="port">Port number</label>
+        <p class="message" id="port-message" role="alert"></p>
         <div class="field-row">
-          <input class="input port-input" id="port" name="port" inputmode="numeric" autocomplete="off" aria-describedby="port-message" disabled>
+          <input class="input port-input" id="port" name="port" inputmode="numeric" autocomplete="off" disabled>
           <button class="button primary" type="submit" disabled>Save</button>
         </div>
-        <p class="message" id="port-message" aria-live="polite"></p>
       </form>
     </section>
 

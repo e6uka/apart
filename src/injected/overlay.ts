@@ -131,6 +131,7 @@ button:focus-visible { outline: 2px solid #EE6AAA; outline-offset: 2px; }
 
 type State = { paused: boolean; offline?: boolean; cursor?: { x: number; y: number } | null };
 type Request = "pause" | "resume" | null;
+type Mode = "absent" | "active" | "paused" | "pending-pause" | "pending-resume";
 
 interface Parts {
   host: HTMLElement;
@@ -144,11 +145,51 @@ interface Parts {
 let offline = false;
 
 let parts: Parts | null = null;
-let pending: Request = null;
-let paused = false;
-let expiry: ReturnType<typeof setTimeout> | null = null;
-let passthrough: ReturnType<typeof setTimeout> | null = null;
+let mode: Mode = "absent";
+let hidden = false;
+let cursorAt: { x: number; y: number } | null = null;
+const timers = new Map<string, ReturnType<typeof setTimeout>>();
+let rippleId = 0;
 let sheet: CSSStyleSheet | null = null;
+
+function arm(key: string, fn: () => void, ms: number): void {
+  disarm(key);
+  timers.set(key, setTimeout(() => {
+    timers.delete(key);
+    fn();
+  }, ms));
+}
+
+function disarm(key: string): void {
+  const timer = timers.get(key);
+  if (timer !== undefined) clearTimeout(timer);
+  timers.delete(key);
+}
+
+function disarmAll(): void {
+  for (const timer of timers.values()) clearTimeout(timer);
+  timers.clear();
+}
+
+function confirmedPaused(): boolean {
+  return mode === "paused" || mode === "pending-resume";
+}
+
+function showsPaused(): boolean {
+  return mode === "paused" || mode === "pending-pause";
+}
+
+function requested(): Request {
+  if (mode === "pending-pause") return "pause";
+  if (mode === "pending-resume") return "resume";
+  return null;
+}
+
+function reconcile(statePaused: boolean): void {
+  if (mode === "pending-pause" && !statePaused) return;
+  if (mode === "pending-resume" && statePaused) return;
+  mode = statePaused ? "paused" : "active";
+}
 
 function reducedMotion(): boolean {
   return matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -193,8 +234,8 @@ function build(): Parts {
   button.type = "button";
   button.addEventListener("click", (event) => {
     event.stopPropagation();
-    pending = paused ? "resume" : "pause";
-    render(!paused);
+    mode = confirmedPaused() ? "pending-resume" : "pending-pause";
+    render();
   });
   for (const type of ["mousedown", "mouseup", "pointerdown", "pointerup", "keydown", "keyup"]) {
     pill.addEventListener(type, (event) => event.stopPropagation());
@@ -225,13 +266,15 @@ function mount(): Parts {
   if (parts && parts.host.isConnected && parts.host.parentNode === target) return parts;
   for (const stale of Array.from(document.querySelectorAll(TAG))) if (stale !== parts?.host) stale.remove();
   parts ??= build();
+  parts.host.toggleAttribute("data-hidden", hidden);
   target.appendChild(parts.host);
   raise(parts.host);
   return parts;
 }
 
-function render(state: boolean): void {
+function render(): void {
   if (!parts) return;
+  const state = showsPaused();
   parts.root.className = [state ? "paused" : "", offline ? "offline" : ""].filter(Boolean).join(" ");
   parts.label.textContent = state ? "You're in control" : "apart is working";
   parts.button.textContent = state ? "Resume" : "Take over";
@@ -242,20 +285,22 @@ function placeCursor(x: number, y: number): void {
   if (!parts) return;
   parts.cursor.style.setProperty("transform", `translate(${Math.round(x) - 3}px, ${Math.round(y) - 2}px)`);
   parts.cursor.classList.add("shown");
+  cursorAt = { x, y };
+}
+
+function resetCursor(): void {
+  cursorAt = null;
+  parts?.cursor.classList.remove("shown");
 }
 
 function tick(state: State): Request {
-  const current = mount();
+  mount();
   offline = state.offline === true;
-  if (pending === null || (pending === "pause") === state.paused) {
-    pending = null;
-    paused = state.paused;
-  }
-  render(pending === null ? paused : pending === "pause");
-  if (state.cursor && !current.cursor.classList.contains("shown")) placeCursor(state.cursor.x, state.cursor.y);
-  if (expiry) clearTimeout(expiry);
-  expiry = setTimeout(remove, TTL_MS);
-  return pending;
+  reconcile(state.paused);
+  render();
+  if (state.cursor && cursorAt === null) placeCursor(state.cursor.x, state.cursor.y);
+  arm("expiry", expire, TTL_MS);
+  return requested();
 }
 
 function point(x: number, y: number, press: boolean): void {
@@ -264,8 +309,7 @@ function point(x: number, y: number, press: boolean): void {
   const rect = current.pill.getBoundingClientRect();
   if (x >= rect.left - 12 && x <= rect.right + 12 && y >= rect.top - 12 && y <= rect.bottom + 12) {
     current.pill.classList.add("passthrough");
-    if (passthrough) clearTimeout(passthrough);
-    passthrough = setTimeout(() => current.pill.classList.remove("passthrough"), PASSTHROUGH_MS);
+    arm("passthrough", () => current.pill.classList.remove("passthrough"), PASSTHROUGH_MS);
   }
   if (!press) return;
   const ripple = document.createElement("div");
@@ -277,12 +321,14 @@ function point(x: number, y: number, press: boolean): void {
     : [{ transform: `translate(${Math.round(x)}px, ${Math.round(y)}px) scale(0.4)`, opacity: 1 }, { transform: `translate(${Math.round(x)}px, ${Math.round(y)}px) scale(1.6)`, opacity: 0 }];
   const animation = ripple.animate(frames, { duration: 420, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" });
   animation.onfinish = () => ripple.remove();
-  setTimeout(() => ripple.remove(), 1000);
+  arm(`ripple-${rippleId++}`, () => ripple.remove(), 1000);
 }
 
 function hide(): Promise<void> {
-  if (!parts?.host.isConnected) return Promise.resolve();
-  parts.host.setAttribute("data-hidden", "");
+  const already = hidden;
+  hidden = true;
+  parts?.host.setAttribute("data-hidden", "");
+  if (already || !parts?.host.isConnected) return Promise.resolve();
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, 120);
     requestAnimationFrame(() => requestAnimationFrame(() => {
@@ -293,14 +339,27 @@ function hide(): Promise<void> {
 }
 
 function show(): void {
+  hidden = false;
   parts?.host.removeAttribute("data-hidden");
 }
 
-function remove(): void {
-  if (expiry) clearTimeout(expiry);
-  expiry = null;
-  pending = null;
+function detach(): void {
+  disarmAll();
+  parts?.pill.classList.remove("passthrough");
+  parts?.root.querySelectorAll(".ripple").forEach((ripple) => ripple.remove());
+  resetCursor();
   parts?.host.remove();
+}
+
+function expire(): void {
+  detach();
+  if (mode === "active" || mode === "paused") mode = "absent";
+}
+
+function remove(): void {
+  detach();
+  mode = "absent";
+  hidden = false;
 }
 
 export const overlay = { tick, point, hide, show, remove };

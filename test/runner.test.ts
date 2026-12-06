@@ -96,4 +96,32 @@ describe("runScript", () => {
     const result = await run("console.log(typeof process, typeof require, typeof globalThis.module);");
     expect(result.out).toEqual(["undefined undefined undefined"]);
   });
+
+  it("refuses to point page at something that is not an open tab of the script", async () => {
+    const result = await run('page = {}; console.log("not reached");');
+    expect(result.ok).toBe(false);
+    expect(result.error).toMatch(/page must be an open tab/);
+    expect(result.out).toEqual([]);
+  });
+
+  it("lets page be cleared", async () => {
+    const result = await run("page = null; console.log(page);");
+    expect(result.ok).toBe(true);
+    expect(result.out).toEqual(["null"]);
+  });
+
+  it("stops listening to the abort signal once the run is over", async () => {
+    const controller = new AbortController();
+    const added: string[] = [];
+    const removed: string[] = [];
+    const signal = controller.signal;
+    const add = signal.addEventListener.bind(signal);
+    const remove = signal.removeEventListener.bind(signal);
+    signal.addEventListener = ((type: string, listener: never, options?: never) => { added.push(type); add(type, listener, options); }) as typeof signal.addEventListener;
+    signal.removeEventListener = ((type: string, listener: never, options?: never) => { removed.push(type); remove(type, listener, options); }) as typeof signal.removeEventListener;
+    const result = await run("console.log(1);", 5000, signal);
+    expect(result.ok).toBe(true);
+    expect(added).toEqual(["abort"]);
+    expect(removed).toEqual(["abort"]);
+  });
 });

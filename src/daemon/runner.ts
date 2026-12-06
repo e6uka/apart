@@ -7,6 +7,7 @@ import { RunControl } from "./control";
 import { Page, type Ownership } from "./page";
 import { MAX_URLS_PER_RUN, sanitizeUrl, type TabInfo } from "../shared/protocol";
 import { processAlive } from "../shared/paths";
+import { SingleFlight, StateMachine } from "../shared/async";
 
 export interface RunOptions {
   code: string;
@@ -81,20 +82,42 @@ class Session {
   readonly visited = new Set<string>();
   tabsOpened = 0;
   page: Page | null = null;
-  aborted = false;
+  readonly abort = new AbortController();
 
-  private freed: Promise<void> | null = null;
+  private readonly phase = new StateMachine<"running" | "stopping" | "closed">("running", { allowed: { running: ["stopping", "closed"], stopping: ["closed"], closed: [] } });
+  private freedDone = false;
+  private readonly freeOnce = new SingleFlight<string, void>();
+  private readonly attaching = new SingleFlight<string, Page>();
 
   constructor(private readonly bridge: BrowserBackend, private readonly runDir: string, private readonly log: (text: string) => void = () => undefined, private readonly agent?: string, private readonly agentPid?: number, readonly control = new RunControl(), private readonly overlay = true) {}
 
   freeTabsOfEndedAgents(): Promise<void> {
     if (this.bridge.headless) return Promise.resolve();
-    this.freed ??= (async () => {
+    if (this.freedDone) return Promise.resolve();
+    return this.freeOnce.run("free", async () => {
       const tabs = await this.bridge.listTabs();
       const tabIds = tabs.filter((tab) => tab.agent && tab.agentPid && !processAlive(tab.agentPid)).map((tab) => tab.tabId);
       if (tabIds.length) await this.bridge.request("tabs.disown", { tabIds });
-    })().catch(() => undefined);
-    return this.freed;
+      this.freedDone = true;
+    }).catch(() => undefined);
+  }
+
+  get running(): boolean {
+    return this.phase.is("running");
+  }
+
+  stop(): void {
+    if (this.phase.go("stopping")) {
+      this.control.end();
+      this.abort.abort();
+    }
+  }
+
+  selectPage(page: Page | null): void {
+    if (page !== null && (!this.tabs.includes(page) || page.isClosed())) {
+      throw new Error("page must be an open tab of this script. Use openTab(url) or attachBrowserTab(targetId) to get one");
+    }
+    this.page = page;
   }
 
   async openTab(url = "about:blank", options: OpenTabOptions = {}): Promise<Page> {
@@ -103,8 +126,13 @@ class Session {
     const reused = url !== "about:blank" && !options.newTab
       ? await this.bridge.request<TabInfo | null>("tabs.reuse", { url, ...(this.agent ? { agent: this.agent } : {}), ...(this.agent && this.agentPid ? { agentPid: this.agentPid } : {}) }).catch(() => null)
       : null;
+    this.assertActive();
     const info = reused ?? await this.bridge.request<TabInfo>("tabs.create", { url: "about:blank" });
     if (!reused) this.tabsOpened += 1;
+    if (!this.running) {
+      if (!reused) await this.bridge.request("tabs.close", { tabId: info.tabId }).catch(() => undefined);
+      this.assertActive();
+    }
     const page = await this.attach(info.tabId, "owned", reused ? info.url : "about:blank");
     if (url !== "about:blank") {
       await page.goto(url).catch((error) => {
@@ -133,18 +161,23 @@ class Session {
       this.page = existing;
       return existing;
     }
-    await this.freeTabsOfEndedAgents();
-    const info = (await this.bridge.listTabs()).find((tab) => String(tab.tabId) === String(targetId));
-    if (!info) throw new Error(`No open browser tab found for targetId ${targetId}`);
-    if (info.agent && info.agent !== this.agent) {
-      throw new Error(`Tab ${targetId} belongs to agent "${info.agent}". Open your own tab with openTab(url) instead.`);
-    }
-    return this.attach(info.tabId, "borrowed", info.url);
+    return this.attaching.run(String(targetId), async () => {
+      await this.freeTabsOfEndedAgents();
+      this.assertActive();
+      const info = (await this.bridge.listTabs()).find((tab) => String(tab.tabId) === String(targetId));
+      this.assertActive();
+      if (!info) throw new Error(`No open browser tab found for targetId ${targetId}`);
+      if (info.agent && info.agent !== this.agent) {
+        throw new Error(`Tab ${targetId} belongs to agent "${info.agent}". Open your own tab with openTab(url) instead.`);
+      }
+      return this.attach(info.tabId, "borrowed", info.url);
+    });
   }
 
   async attachActiveBrowserTab(): Promise<Page> {
     this.assertActive();
     const info = await this.bridge.request<TabInfo | null>("tabs.active");
+    this.assertActive();
     if (!info) throw new Error("No active browser tab");
     return this.attachBrowserTab(String(info.tabId));
   }
@@ -154,15 +187,19 @@ class Session {
   }
 
   async cleanup(keepTabs = false): Promise<void> {
-    this.aborted = true;
-    this.control.end();
+    this.stop();
     await Promise.allSettled(this.tabs.map((tab) => (keepTabs && tab.ownership === "owned" ? tab.leaveOpen(this.agent, this.agentPid) : tab.close())));
     this.tabs.length = 0;
     this.page = null;
+    this.phase.go("closed");
   }
 
   private async attach(tabId: number, ownership: Ownership, url: string): Promise<Page> {
     const page = await Page.attach(this.bridge, tabId, ownership, this.runDir, url, (visited) => this.recordVisit(visited), this.log, this.control, this.overlay);
+    if (!this.running) {
+      await page.close().catch(() => undefined);
+      this.assertActive();
+    }
     this.tabs.push(page);
     this.page = page;
     return page;
@@ -174,7 +211,7 @@ class Session {
   }
 
   private assertActive(): void {
-    if (this.aborted) throw new Error("Script was aborted");
+    if (!this.running) throw new Error("Script was aborted");
   }
 }
 
@@ -184,7 +221,7 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
   const session = new Session(options.bridge, options.runDir, (text) => emitLine(text), options.agent, options.agentPid, new RunControl(), options.overlay ?? true);
   const confinedFs = createConfinedFs(options.runDir);
   const timers = new Set<NodeJS.Timeout>();
-  const abort = new AbortController();
+  const abort = session.abort;
   let written = 0;
   let truncatedNotice = false;
   let displayCount = 0;
@@ -282,7 +319,7 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
   };
   Object.defineProperty(sandbox, "page", {
     get: () => session.page,
-    set: (page: Page | null) => { session.page = page; },
+    set: (page: Page | null) => session.selectPage(page),
     enumerable: true,
     configurable: true,
   });
@@ -290,22 +327,24 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
   let error: string | undefined;
   let cancelTimeout: () => void = () => undefined;
   let offExpired: () => void = () => undefined;
+  let onSignal: (() => void) | null = null;
   try {
     const script = new vm.Script(`(async () => {\n${options.code}\n})()`, { filename: "repl.js" });
     const context = vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
     const timeout = new Promise<never>((_, reject) => {
       cancelTimeout = session.control.timer(options.timeoutMs, () => {
-        abort.abort();
+        session.stop();
         reject(new Error(`Script exceeded the ${Math.round(options.timeoutMs / 1000)}s time limit`));
       });
       offExpired = session.control.onExpired((expired) => {
-        abort.abort();
+        session.stop();
         reject(expired);
       });
       const stopped = () => {
-        abort.abort();
+        session.stop();
         reject(new Error("The script was stopped because the apart command that started it went away"));
       };
+      onSignal = stopped;
       if (options.signal?.aborted) stopped();
       else options.signal?.addEventListener("abort", stopped, { once: true });
     });
@@ -315,7 +354,8 @@ export async function runScript(options: RunOptions): Promise<RunResult> {
   } finally {
     cancelTimeout();
     offExpired();
-    abort.abort();
+    if (onSignal) options.signal?.removeEventListener("abort", onSignal);
+    session.stop();
     for (const pending of timers) clearTimeout(pending);
     await session.cleanup(options.keepTabs);
   }

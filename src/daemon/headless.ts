@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { BrowserBackend, TabEvent } from "./backend";
+import { KeyedMemo, PendingRequests } from "../shared/async";
 import { windowsInstallPaths } from "../shared/browsers";
 import type { ExtRequestMethod, TabInfo } from "../shared/protocol";
 
@@ -14,8 +15,6 @@ const LAUNCH_TIMEOUT_MS = 45000;
 const CLOSE_GRACE_MS = 3000;
 const DEFAULT_IDLE_MS = 5 * 60 * 1000;
 const STDERR_TAIL_BYTES = 4000;
-
-type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: NodeJS.Timeout };
 
 interface Target {
   tabId: number;
@@ -77,20 +76,23 @@ export interface HeadlessOptions {
   log?: (message: string) => void;
 }
 
+type HeadlessState = "stopped" | "launching" | "running" | "closing";
+
 export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
   readonly headless = true;
   private child: ChildProcess | null = null;
+  private state: HeadlessState = "stopped";
   private closing: Promise<void> | null = null;
+  private detachListeners: (() => void) | null = null;
   private input: Writable | null = null;
   private starting: Promise<void> | null = null;
-  private pending = new Map<number, Pending>();
-  private nextId = 1;
+  private pending = new PendingRequests<any>();
   private nextTabId = 1;
   private byTarget = new Map<string, Target>();
   private byTab = new Map<number, Target>();
   private bySession = new Map<string, Target>();
   private childSessions = new Map<string, Target>();
-  private downloadDir: string | null = null;
+  private downloadSetup = new KeyedMemo<void>();
   private idleTimer: NodeJS.Timeout | null = null;
   private users = 0;
   private stderrTail = "";
@@ -100,19 +102,22 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
   }
 
   get connected(): boolean {
-    return this.child !== null && this.input !== null && this.closing === null;
+    return this.state === "running";
   }
 
   async acquire(): Promise<void> {
     this.users += 1;
     this.cancelIdle();
     try {
-      if (this.closing) await this.closing;
-      if (!this.connected) {
-        this.starting ??= this.launch().finally(() => {
-          this.starting = null;
-        });
-        await this.starting;
+      while (this.state !== "running") {
+        if (this.state === "closing") await this.closing;
+        else if (this.state === "launching") await this.starting;
+        else {
+          this.starting = this.launch().finally(() => {
+            this.starting = null;
+          });
+          await this.starting;
+        }
       }
     } catch (error) {
       this.users -= 1;
@@ -169,9 +174,7 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
         const target = this.byTab.get(Number(params.tabId));
         if (target?.sessionId) {
           const sessionId = target.sessionId;
-          for (const [child, owner] of this.childSessions) if (owner === target) this.childSessions.delete(child);
-          this.bySession.delete(sessionId);
-          target.sessionId = null;
+          this.dropSessions(target);
           await this.call("Target.detachFromTarget", { sessionId }).catch(() => undefined);
         }
         return true as T;
@@ -185,10 +188,7 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
       }
       case "downloads.enable": {
         const downloadPath = String(params.downloadPath);
-        if (this.downloadDir !== downloadPath) {
-          await this.call("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath, eventsEnabled: true });
-          this.downloadDir = downloadPath;
-        }
+        await this.downloadSetup.run(downloadPath, () => this.call("Browser.setDownloadBehavior", { behavior: "allowAndName", downloadPath, eventsEnabled: true }).then(() => undefined));
         return { mode: "direct", downloadPath } as T;
       }
       case "downloads.expect":
@@ -213,9 +213,12 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
 
   close(): Promise<void> {
     this.cancelIdle();
+    if (this.state === "launching") return (this.starting ?? Promise.resolve()).catch(() => undefined).then(() => this.close());
     const child = this.child;
-    if (!child) return Promise.resolve();
-    this.closing ??= (async () => {
+    if (!child || this.state === "stopped") return Promise.resolve();
+    if (this.closing) return this.closing;
+    this.state = "closing";
+    this.closing = (async () => {
       this.options.log?.("closing headless Chrome");
       const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
       await this.call("Browser.close", {}, undefined, CLOSE_GRACE_MS).catch(() => undefined);
@@ -239,6 +242,18 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
         ? `APART_CHROME points to ${process.env.APART_CHROME}, which does not exist.`
         : "No Chrome or Chromium found for headless runs. Install Google Chrome, or set APART_CHROME to a Chrome or Chromium executable.");
     }
+    this.state = "launching";
+    try {
+      await this.start(executable);
+    } catch (error) {
+      this.teardown();
+      throw error;
+    }
+    if (this.state !== "launching") throw new HeadlessUnavailableError(`Headless Chrome exited during startup.${this.lastStderrLine()}`);
+    this.state = "running";
+  }
+
+  private async start(executable: string): Promise<void> {
     await fs.mkdir(this.options.profileDir, { recursive: true, mode: 0o700 });
     this.stderrTail = "";
     const child = spawn(executable, [
@@ -256,13 +271,15 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
     const output = child.stdio[4] as Readable;
     child.stderr?.setEncoding("utf8");
     child.stderr?.on("data", (chunk: string) => {
+      if (this.child !== child) return;
       this.stderrTail = (this.stderrTail + chunk).slice(-STDERR_TAIL_BYTES);
     });
     input.on("error", () => undefined);
     output.on("error", () => undefined);
 
     let buffer = Buffer.alloc(0);
-    output.on("data", (chunk: Buffer) => {
+    const onOutput = (chunk: Buffer) => {
+      if (this.child !== child) return;
       buffer = Buffer.concat([buffer, chunk]);
       let end = buffer.indexOf(0);
       while (end >= 0) {
@@ -275,7 +292,12 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
           continue;
         }
       }
-    });
+    };
+    output.on("data", onOutput);
+    this.detachListeners = () => {
+      output.off("data", onOutput);
+      child.stderr?.removeAllListeners("data");
+    };
 
     const failure = new Promise<never>((_, reject) => {
       child.once("error", (error) => reject(new HeadlessUnavailableError(`Could not start headless Chrome at ${executable}: ${error.message}`)));
@@ -290,8 +312,7 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
       await Promise.race([this.call("Target.setDiscoverTargets", { discover: true }, undefined, LAUNCH_TIMEOUT_MS), failure]);
     } catch (error) {
       child.kill("SIGKILL");
-      this.child = null;
-      this.input = null;
+      this.teardown();
       throw error instanceof HeadlessUnavailableError ? error : new HeadlessUnavailableError(`Headless Chrome did not respond: ${error instanceof Error ? error.message : String(error)}.${this.lastStderrLine()}`);
     }
     this.options.log?.(`headless Chrome started (pid ${child.pid}, ${executable})`);
@@ -305,25 +326,19 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
   private call<T = any>(method: string, params: Record<string, unknown> = {}, sessionId?: string, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
     const input = this.input;
     if (!input) return Promise.reject(new Error("Headless Chrome is not running"));
-    const id = this.nextId++;
-    return new Promise<T>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new Error(`Headless Chrome did not answer ${method} within ${Math.round(timeoutMs / 1000)}s`));
-      }, timeoutMs);
-      this.pending.set(id, { resolve, reject, timer });
-      input.write(`${JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })}\0`);
-    });
+    return this.pending.start(
+      timeoutMs,
+      () => new Error(`Headless Chrome did not answer ${method} within ${Math.round(timeoutMs / 1000)}s`),
+      (id) => {
+        input.write(`${JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) })}\0`);
+      },
+    );
   }
 
   private onMessage(message: CdpMessage): void {
     if (typeof message.id === "number") {
-      const pending = this.pending.get(message.id);
-      if (!pending) return;
-      this.pending.delete(message.id);
-      clearTimeout(pending.timer);
-      if (message.error) pending.reject(new Error(message.error.message));
-      else pending.resolve(message.result);
+      if (message.error) this.pending.reject(message.id, new Error(message.error.message));
+      else this.pending.resolve(message.id, message.result);
       return;
     }
     if (message.sessionId) {
@@ -352,8 +367,7 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
     } else if (message.method === "Target.detachedFromTarget") {
       const target = this.bySession.get(params.sessionId);
       if (!target) return;
-      this.bySession.delete(params.sessionId);
-      target.sessionId = null;
+      this.dropSessions(target);
       this.emit(`tab:${target.tabId}`, { method: "__detached", params: { reason: "target_closed" } });
     } else if (message.method === "Target.targetDestroyed") {
       const target = this.byTarget.get(params.targetId);
@@ -364,29 +378,35 @@ export class HeadlessBrowser extends EventEmitter implements BrowserBackend {
 
   private onExit(child: ChildProcess): void {
     if (this.child !== child) return;
+    this.teardown();
+  }
+
+  private teardown(): void {
+    const wasRunning = this.child !== null;
+    this.detachListeners?.();
+    this.detachListeners = null;
     this.child = null;
     this.input = null;
-    for (const pending of this.pending.values()) {
-      clearTimeout(pending.timer);
-      pending.reject(new Error("Headless Chrome exited"));
-    }
-    this.pending.clear();
+    this.state = "stopped";
+    this.pending.rejectAll(new Error("Headless Chrome exited"));
     this.childSessions.clear();
-    this.downloadDir = null;
+    this.downloadSetup.clear();
     for (const target of Array.from(this.byTarget.values())) this.forget(target);
-    this.nextTabId = 1;
-    this.options.log?.("headless Chrome stopped");
+    if (wasRunning) this.options.log?.("headless Chrome stopped");
+  }
+
+  private dropSessions(target: Target): void {
+    for (const [sessionId, owner] of this.childSessions) if (owner === target) this.childSessions.delete(sessionId);
+    if (target.sessionId) this.bySession.delete(target.sessionId);
+    target.sessionId = null;
   }
 
   private forget(target: Target): void {
-    for (const [sessionId, owner] of this.childSessions) if (owner === target) this.childSessions.delete(sessionId);
+    const attached = target.sessionId !== null;
+    this.dropSessions(target);
     this.byTarget.delete(target.targetId);
     this.byTab.delete(target.tabId);
-    if (target.sessionId) {
-      this.bySession.delete(target.sessionId);
-      target.sessionId = null;
-      this.emit(`tab:${target.tabId}`, { method: "__detached", params: { reason: "target_closed" } });
-    }
+    if (attached) this.emit(`tab:${target.tabId}`, { method: "__detached", params: { reason: "target_closed" } });
   }
 
   private track(targetId: string, url: string, title: string): Target {

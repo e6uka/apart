@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
 import { mergeRuns, RUN_HISTORY_LIMIT, type RunRecord } from "../shared/protocol";
+import { saveThenAssign } from "../shared/async";
+import { readJsonIfExists } from "../shared/files";
 
 export class RunHistory {
   private runs: RunRecord[] | null = null;
@@ -12,10 +14,7 @@ export class RunHistory {
   }
 
   add(run: RunRecord): Promise<void> {
-    return this.enqueue(async () => {
-      this.runs = mergeRuns(await this.load(), [run], 0, this.limit);
-      await this.save();
-    });
+    return this.enqueue(async () => this.commit(mergeRuns(await this.load(), [run], 0, this.limit)));
   }
 
   clearBefore(at: number): Promise<void> {
@@ -23,8 +22,7 @@ export class RunHistory {
       const runs = await this.load();
       const kept = runs.filter((run) => run.startedAt >= at);
       if (kept.length === runs.length) return;
-      this.runs = kept;
-      await this.save();
+      await this.commit(kept);
     });
   }
 
@@ -34,20 +32,20 @@ export class RunHistory {
     return next;
   }
 
+  private commit(next: RunRecord[]): Promise<void> {
+    return saveThenAssign((runs) => this.save(runs), (runs) => { this.runs = runs; }, next);
+  }
+
   private async load(): Promise<RunRecord[]> {
     if (this.runs) return this.runs;
-    try {
-      const parsed = JSON.parse(await fs.readFile(this.file, "utf8")) as unknown;
-      this.runs = Array.isArray(parsed) ? mergeRuns([], parsed as RunRecord[], 0, this.limit) : [];
-    } catch {
-      this.runs = [];
-    }
+    const parsed = await readJsonIfExists(this.file);
+    this.runs = Array.isArray(parsed) ? mergeRuns([], parsed as RunRecord[], 0, this.limit) : [];
     return this.runs;
   }
 
-  private async save(): Promise<void> {
+  private async save(runs: RunRecord[]): Promise<void> {
     const temp = `${this.file}.${process.pid}.tmp`;
-    await fs.writeFile(temp, JSON.stringify(this.runs ?? []), { mode: 0o600 });
+    await fs.writeFile(temp, JSON.stringify(runs), { mode: 0o600 });
     await fs.rename(temp, this.file);
   }
 }

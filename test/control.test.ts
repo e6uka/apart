@@ -75,4 +75,35 @@ describe("RunControl", () => {
     control.end();
     expect(control.paused).toBe(false);
   });
+
+  it("is already ended when end wakes listeners", () => {
+    const control = new RunControl();
+    const seen: boolean[] = [];
+    control.pause();
+    control.onChange(() => {
+      seen.push(control.pause());
+    });
+    control.end();
+    expect(seen).toEqual([false]);
+    expect(control.paused).toBe(false);
+  });
+
+  it("does not fire timers after the run ended", () => {
+    const control = new RunControl();
+    const fired = vi.fn();
+    control.timer(100, fired);
+    control.pause();
+    control.end();
+    vi.advanceTimersByTime(1000);
+    expect(fired).not.toHaveBeenCalled();
+  });
+
+  it("only lets the named owner resume when one is given", () => {
+    const control = new RunControl();
+    const tab = {};
+    control.pause(tab);
+    expect(control.resume({})).toBe(false);
+    expect(control.paused).toBe(true);
+    expect(control.resume()).toBe(true);
+  });
 });

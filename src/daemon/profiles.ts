@@ -4,6 +4,8 @@ import { existsSync, readFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { SingleFlight } from "../shared/async";
+import { readTextIfExists } from "../shared/files";
 import { processAlive } from "../shared/paths";
 import { PROFILE_CACHE_NAME, PROFILE_MARKER_PREFIX } from "../shared/protocol";
 import { isExtensionBrowserName, MAC_APPS, WINDOWS_APPS, windowsInstallPaths } from "../shared/browsers";
@@ -180,13 +182,15 @@ function numbered(base: string, n: number): string {
 }
 
 export function parseProfiles(text: string): Map<string, Entry> {
-  const entries = new Map<string, Entry>();
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(text);
+    return profileEntries(JSON.parse(text));
   } catch {
-    return entries;
+    return new Map();
   }
+}
+
+function profileEntries(parsed: unknown): Map<string, Entry> {
+  const entries = new Map<string, Entry>();
   if (!parsed || typeof parsed !== "object") return entries;
   for (const [profile, entry] of Object.entries(parsed as Record<string, unknown>)) {
     const { browser, name, dir, app } = (entry ?? {}) as Partial<Entry>;
@@ -207,7 +211,7 @@ export interface ProfileNamesOptions {
 }
 
 export class ProfileNames {
-  private entries: Promise<Map<string, Entry>> | null = null;
+  private loaded: { modified: number | null; entries: Map<string, Entry> } | null = null;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly locate: (userDataDir: string, profile: string) => Promise<string | null>;
   private readonly retryMs: number;
@@ -215,7 +219,11 @@ export class ProfileNames {
   constructor(private readonly file: string | null = null, options: ProfileNamesOptions = {}) {
     this.locate = options.locate ?? locateProfile;
     this.retryMs = options.retryMs ?? RETRY_LOCATE_MS;
+    this.load = () => this.loads.run("load", () => this.refresh());
   }
+
+  private readonly load: () => Promise<Map<string, Entry>>;
+  private readonly loads = new SingleFlight<"load", Map<string, Entry>>();
 
   async match(profile: string, peer: PeerInfo, chosen?: string): Promise<ProfileMatch> {
     const userDataDir = peer.userDataDir ?? defaultUserDataDir(peer.browser) ?? undefined;
@@ -241,9 +249,27 @@ export class ProfileNames {
     return next;
   }
 
-  private load(): Promise<Map<string, Entry>> {
-    this.entries ??= this.file ? fs.readFile(this.file, "utf8").then(parseProfiles, () => new Map()) : Promise.resolve(new Map());
-    return this.entries;
+  private async modifiedAt(): Promise<number | null> {
+    if (!this.file) return null;
+    try {
+      return (await fs.stat(this.file)).mtimeMs;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw error;
+    }
+  }
+
+  private async refresh(): Promise<Map<string, Entry>> {
+    if (!this.file) {
+      this.loaded ??= { modified: null, entries: new Map() };
+      return this.loaded.entries;
+    }
+    const modified = await this.modifiedAt();
+    if (this.loaded && this.loaded.modified === modified) return this.loaded.entries;
+    const text = await readTextIfExists(this.file);
+    const entries = text === null ? new Map<string, Entry>() : parseProfiles(text);
+    this.loaded = { modified, entries };
+    return entries;
   }
 
   async launchTarget(name: string): Promise<LaunchTarget | null> {
@@ -305,6 +331,7 @@ export class ProfileNames {
     const temp = `${this.file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
     await fs.writeFile(temp, `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`, { mode: 0o600 });
     await fs.rename(temp, this.file);
+    this.loaded = { modified: await this.modifiedAt().catch(() => null), entries };
   }
 }
 

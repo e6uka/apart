@@ -1,3 +1,5 @@
+import { StateMachine } from "../shared/async";
+
 export const MAX_PAUSE_MS = 15 * 60 * 1000;
 
 export class PausedTooLongError extends Error {
@@ -16,11 +18,13 @@ export class ScriptStoppedError extends Error {
 
 type Listener = (paused: boolean) => void;
 
+type RunState = "running" | "paused" | "ended";
+
 export class RunControl {
+  private readonly phase = new StateMachine<RunState>("running", { allowed: { running: ["paused", "ended"], paused: ["running", "ended"], ended: [] } });
   private pausedAt: number | null = null;
   private pauser: unknown = null;
   private pausedTotal = 0;
-  private ended = false;
   private expiry: NodeJS.Timeout | null = null;
   private readonly listeners = new Set<Listener>();
   private readonly expiredListeners = new Set<(error: Error) => void>();
@@ -28,7 +32,7 @@ export class RunControl {
   constructor(private readonly maxPauseMs = MAX_PAUSE_MS) {}
 
   get paused(): boolean {
-    return this.pausedAt !== null;
+    return this.phase.is("paused");
   }
 
   now(): number {
@@ -37,11 +41,12 @@ export class RunControl {
   }
 
   pausedBy(owner: unknown): boolean {
-    return this.pausedAt !== null && this.pauser === owner;
+    return this.phase.is("paused") && this.pauser === owner;
   }
 
   pause(owner: unknown = null): boolean {
-    if (this.ended || this.pausedAt !== null) return false;
+    if (!this.phase.is("running")) return false;
+    this.phase.go("paused");
     this.pausedAt = Date.now();
     this.pauser = owner;
     this.expiry = setTimeout(() => {
@@ -53,20 +58,26 @@ export class RunControl {
     return true;
   }
 
-  resume(): boolean {
-    if (this.pausedAt === null) return false;
-    this.pausedTotal += Date.now() - this.pausedAt;
-    this.pausedAt = null;
-    this.pauser = null;
-    if (this.expiry) clearTimeout(this.expiry);
-    this.expiry = null;
-    this.emit();
+  resume(owner?: unknown): boolean {
+    if (!this.phase.is("paused")) return false;
+    if (owner !== undefined && this.pauser !== owner) return false;
+    this.leavePause("running");
     return true;
   }
 
   end(): void {
-    this.resume();
-    this.ended = true;
+    if (this.phase.is("paused")) this.leavePause("ended");
+    else this.phase.go("ended");
+  }
+
+  private leavePause(next: RunState): void {
+    if (this.pausedAt !== null) this.pausedTotal += Date.now() - this.pausedAt;
+    this.pausedAt = null;
+    this.pauser = null;
+    if (this.expiry) clearTimeout(this.expiry);
+    this.expiry = null;
+    this.phase.go(next);
+    this.emit();
   }
 
   onChange(listener: Listener): () => void {
@@ -80,8 +91,8 @@ export class RunControl {
   }
 
   async gate(): Promise<boolean> {
-    if (this.ended) throw new ScriptStoppedError();
-    if (this.pausedAt === null) return false;
+    if (this.phase.is("ended")) throw new ScriptStoppedError();
+    if (this.phase.is("running")) return false;
     await new Promise<void>((resolve) => {
       const off = this.onChange((paused) => {
         if (paused) return;
@@ -89,7 +100,7 @@ export class RunControl {
         resolve();
       });
     });
-    if (this.ended) throw new ScriptStoppedError();
+    if (this.phase.is("ended")) throw new ScriptStoppedError();
     return true;
   }
 
@@ -99,7 +110,7 @@ export class RunControl {
     let offChange: (() => void) | null = null;
     let cancelled = false;
     const schedule = () => {
-      if (cancelled) return;
+      if (cancelled || this.phase.is("ended")) return;
       if (this.paused) {
         offChange = this.onChange((paused) => {
           if (paused) return;

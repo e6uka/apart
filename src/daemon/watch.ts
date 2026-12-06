@@ -1,4 +1,5 @@
 import util from "node:util";
+import { BoundedMap, deferred, pushBounded, StateMachine } from "../shared/async";
 
 type Send = <T = Record<string, any>>(method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<T>;
 type Emit = (event: WatchEvent, value: unknown) => void;
@@ -18,6 +19,10 @@ const EXTRA_INFO_GRACE_MS = 1000;
 const EXTRA_INFO_WAIT_MS = 3000;
 const MAX_RECENT_REQUESTS = 500;
 const MAX_DOCUMENTS = 20;
+const MAX_SOCKETS = 1000;
+const MAX_SKIPPED_REQUESTS = 1000;
+const MAX_QUEUED_EXTRAS = 20;
+const CONSOLE_METHODS = new Set(["Runtime.consoleAPICalled", "Runtime.exceptionThrown", "Log.entryAdded"]);
 const LOG_LEVELS: Record<string, string> = { verbose: "debug", info: "info", warning: "warning", error: "error" };
 const RESOURCE_TYPES: Record<string, string> = { XHR: "xhr", EventSource: "eventsource", WebSocket: "websocket", TextTrack: "texttrack", CSPViolationReport: "cspviolationreport" };
 
@@ -41,12 +46,6 @@ function lowerKeys(headers: Record<string, unknown> | undefined): Record<string,
 
 function wait(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms).unref?.());
-}
-
-function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
-  let resolve: (value: T) => void = () => undefined;
-  const promise = new Promise<T>((done) => { resolve = done; });
-  return { promise, resolve };
 }
 
 function previewValue(property: { type: string; subtype?: string; value?: string; valuePreview?: ObjectPreview }): unknown {
@@ -175,12 +174,17 @@ export class ConsoleMessage {
   [util.inspect.custom]() { return `ConsoleMessage(${this.kind}: ${this.message})`; }
 
   _refresh(args: RemoteObject[]): void {
-    this.message = formatConsole(args);
-    this.values = args.map(plainValue);
+    const message = formatConsole(args);
+    const values = args.map(plainValue);
+    this.message = message;
+    this.values = values;
   }
 }
 
+type RequestPhase = "pending" | "responded" | "finished" | "failed";
+
 export class Request {
+  private readonly phase = new StateMachine<RequestPhase>("pending", { allowed: { pending: ["responded", "finished", "failed"], responded: ["finished", "failed"], finished: [], failed: [] } });
   private extraHeaders: Record<string, string> | null = null;
   private answer: Response | null = null;
   private failed: { errorText: string } | null = null;
@@ -188,7 +192,7 @@ export class Request {
   private cached = false;
   private endTime = -1;
   private readonly answered = deferred<Response | null>();
-  private readonly settled = deferred<void>();
+  private readonly ended = deferred<void>();
   private readonly extraArrived = deferred<void>();
   _seq = 0;
 
@@ -203,7 +207,7 @@ export class Request {
   async allHeaders(): Promise<Record<string, string>> {
     if (!this.extraHeaders) {
       const response = await Promise.race([this.answered.promise, wait(EXTRA_INFO_GRACE_MS).then(() => null)]);
-      if (response?._expectsExtra()) await Promise.race([this.extraArrived.promise, wait(EXTRA_INFO_WAIT_MS)]);
+      if (response?._expectsExtra() && !this.phase.is("finished", "failed")) await Promise.race([this.extraArrived.promise, this.ended.promise, wait(EXTRA_INFO_WAIT_MS)]);
     }
     return { ...this.headers(), ...(this.extraHeaders ?? {}) };
   }
@@ -260,21 +264,28 @@ export class Request {
   _markCached(): void { this.cached = true; }
   _wasCached(): boolean { return this.cached; }
   _response(): Response | null { return this.answer; }
-  _respond(response: Response): void {
+  _canRespond(): boolean { return this.phase.is("pending"); }
+  _respond(response: Response): boolean {
+    if (!this.phase.go("responded")) return false;
     this.answer = response;
     this.answered.resolve(response);
+    return true;
   }
-  _finish(timestamp: number): void {
+  _finish(timestamp: number): boolean {
+    if (!this.phase.go("finished")) return false;
     this.endTime = timestamp;
     this.answered.resolve(null);
     this.answer?._settle(null);
-    this.settled.resolve();
+    this.ended.resolve();
+    return true;
   }
-  _fail(errorText: string): void {
+  _fail(errorText: string): boolean {
+    if (!this.phase.go("failed")) return false;
     this.failed = { errorText };
     this.answered.resolve(null);
     this.answer?._settle(errorText);
-    this.settled.resolve();
+    this.ended.resolve();
+    return true;
   }
 }
 
@@ -408,26 +419,34 @@ function pageError(details: Params): Error {
   return error;
 }
 
+type Toggle = "off" | "enabling" | "on";
+
 export class Watcher {
-  consoleOn = false;
-  networkOn = false;
+  private consoleState: Toggle = "off";
+  private consoleFlight: Promise<void> | null = null;
+  private networkState: Toggle = "off";
+  private networkFlight: Promise<void> | null = null;
   private liveSince = Infinity;
   private replaying = 0;
-  private enriching: Promise<void>[] = [];
+  private readonly enriching = new Set<Promise<void>>();
   private readonly messages: ConsoleMessage[] = [];
   private readonly errors: Error[] = [];
-  private readonly counts = new Map<string, number>();
+  private readonly counts = new BoundedMap<string, number>(MAX_SEEN_KEYS);
   private replayCounts = new Map<string, number>();
   private readonly ownContexts = new Set<string>();
   private readonly inflight = new Map<string, Request>();
-  private readonly recent = new Map<string, Request>();
-  private readonly pendingRequestExtra = new Map<string, Record<string, unknown>[]>();
-  private readonly pendingResponseExtra = new Map<string, Params[]>();
-  private readonly sockets = new Map<string, WebSocket>();
-  private readonly documents = new Map<string, Request>();
+  private readonly recent = new BoundedMap<string, Request>(MAX_RECENT_REQUESTS);
+  private readonly skipped = new BoundedMap<string, true>(MAX_SKIPPED_REQUESTS);
+  private readonly pendingRequestExtra = new BoundedMap<string, Record<string, unknown>[]>(MAX_PENDING_KEYS);
+  private readonly pendingResponseExtra = new BoundedMap<string, Params[]>(MAX_PENDING_KEYS);
+  private readonly sockets = new BoundedMap<string, WebSocket>(MAX_SOCKETS, (_key, socket) => socket._emit("close", undefined));
+  private readonly documents = new BoundedMap<string, Request>(MAX_DOCUMENTS);
   private requestCount = 0;
 
   constructor(private readonly send: Send, private readonly emit: Emit, private readonly log: Log) {}
+
+  get consoleOn(): boolean { return this.consoleState !== "off"; }
+  get networkOn(): boolean { return this.networkState !== "off"; }
 
   navigated(): void {
     this.messages.length = 0;
@@ -439,14 +458,35 @@ export class Watcher {
   consoleMessages(): ConsoleMessage[] { return [...this.messages]; }
   pageErrors(): Error[] { return [...this.errors]; }
 
-  async setConsole(on: boolean, sessions: (string | undefined)[]): Promise<void> {
-    if (on === this.consoleOn) return;
-    this.consoleOn = on;
+  setConsole(on: boolean, sessions: (string | undefined)[]): Promise<void> {
     if (!on) {
+      if (this.consoleState === "off") return Promise.resolve();
+      this.consoleState = "off";
       this.ownContexts.clear();
-      await Promise.all(sessions.map((sessionId) => this.disableConsole(sessionId)));
-      return;
+      return Promise.all(sessions.map((sessionId) => this.disableConsole(sessionId))).then(() => undefined);
     }
+    if (this.consoleState === "on") return Promise.resolve();
+    if (this.consoleState === "enabling" && this.consoleFlight) return this.consoleFlight;
+    this.consoleState = "enabling";
+    const flight = this.enableAllConsole(sessions).finally(() => {
+      if (this.consoleFlight === flight) this.consoleFlight = null;
+    });
+    this.consoleFlight = flight;
+    return flight;
+  }
+
+  startNetwork(sessions: (string | undefined)[]): Promise<void> {
+    if (this.networkState === "on") return Promise.resolve();
+    if (this.networkState === "enabling" && this.networkFlight) return this.networkFlight;
+    this.networkState = "enabling";
+    const flight = this.enableAllNetwork(sessions).finally(() => {
+      if (this.networkFlight === flight) this.networkFlight = null;
+    });
+    this.networkFlight = flight;
+    return flight;
+  }
+
+  private async enableAllConsole(sessions: (string | undefined)[]): Promise<void> {
     this.liveSince = Date.now();
     this.replayCounts = new Map();
     this.replaying += 1;
@@ -455,17 +495,20 @@ export class Watcher {
     } finally {
       this.replaying -= 1;
     }
-    await Promise.all(this.enriching.splice(0));
+    while (this.enriching.size) await Promise.all([...this.enriching]);
+    if (this.consoleState === "enabling") this.consoleState = "on";
   }
 
-  async startNetwork(sessions: (string | undefined)[]): Promise<void> {
-    if (this.networkOn) return;
-    this.networkOn = true;
-    await Promise.all(sessions.map((sessionId) => this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch((error) => {
-      if (sessionId !== undefined) return;
-      this.networkOn = false;
-      throw error;
-    })));
+  private async enableAllNetwork(sessions: (string | undefined)[]): Promise<void> {
+    const results = await Promise.allSettled(sessions.map((sessionId) => this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId)));
+    const mainFailure = results.find((result, index) => sessions[index] === undefined && result.status === "rejected");
+    if (!mainFailure) {
+      if (this.networkState === "enabling") this.networkState = "on";
+      return;
+    }
+    if (this.networkState === "enabling") this.networkState = "off";
+    await Promise.all(sessions.map((sessionId, index) => (results[index].status === "fulfilled" && sessionId !== undefined ? this.send("Network.disable", {}, sessionId).catch(() => undefined) : undefined)));
+    throw (mainFailure as PromiseRejectedResult).reason;
   }
 
   requestMark(): number {
@@ -492,7 +535,7 @@ export class Watcher {
 
   attachSession(sessionId: string): void {
     if (this.networkOn) void this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch(() => undefined);
-    if (this.consoleOn) void this.enableConsole(sessionId);
+    if (this.consoleOn) this.trackReplay(this.enableConsole(sessionId));
   }
 
   detachSession(sessionId: string): void {
@@ -501,19 +544,19 @@ export class Watcher {
     for (const [key, request] of Array.from(this.inflight)) {
       if (request.sessionId !== sessionId) continue;
       this.forget(key);
-      request._fail("net::ERR_ABORTED");
-      this.emit("requestfailed", request);
+      if (request._fail("net::ERR_ABORTED")) this.emit("requestfailed", request);
     }
     for (const [key, socket] of Array.from(this.sockets)) {
       if (!key.startsWith(prefix)) continue;
       this.sockets.delete(key);
       socket._emit("close", undefined);
     }
-    for (const map of [this.pendingRequestExtra, this.pendingResponseExtra]) for (const key of Array.from(map.keys())) if (key.startsWith(prefix)) map.delete(key);
+    for (const map of [this.pendingRequestExtra, this.pendingResponseExtra, this.skipped] as Map<string, unknown>[]) for (const key of Array.from(map.keys())) if (key.startsWith(prefix)) map.delete(key);
   }
 
   handle(method: string, params: Params, sessionId: string | undefined): boolean {
     if (method.startsWith("Network.") && !this.networkOn) return false;
+    if (CONSOLE_METHODS.has(method) && !this.consoleOn) return false;
     switch (method) {
       case "Runtime.executionContextCreated":
         if (params.context?.name === "__apart") this.ownContexts.add(`${sessionId ?? ""}:${params.context.id}`);
@@ -574,6 +617,15 @@ export class Watcher {
     return false;
   }
 
+  private trackReplay(replay: Promise<void>): void {
+    this.replaying += 1;
+    const tracked = replay.catch(() => undefined).finally(() => {
+      this.replaying -= 1;
+      this.enriching.delete(tracked);
+    });
+    this.enriching.add(tracked);
+  }
+
   private async enableConsole(sessionId: string | undefined): Promise<void> {
     await Promise.all([this.send("Runtime.enable", {}, sessionId).catch(() => undefined), this.send("Log.enable", {}, sessionId).catch(() => undefined)]);
   }
@@ -594,17 +646,13 @@ export class Watcher {
       this.replayCounts.set(key, occurrence);
       if (occurrence <= known) return { added: false, live: false };
     }
-    this.counts.delete(key);
     this.counts.set(key, known + 1);
-    if (this.counts.size > MAX_SEEN_KEYS) this.counts.delete(this.counts.keys().next().value as string);
     if (message) {
-      this.messages.push(message);
-      if (this.messages.length > MAX_BUFFERED) this.messages.shift();
+      pushBounded(this.messages, message, MAX_BUFFERED);
       if (live) this.emit("console", message);
     }
     if (error) {
-      this.errors.push(error);
-      if (this.errors.length > MAX_BUFFERED) this.errors.shift();
+      pushBounded(this.errors, error, MAX_BUFFERED);
       if (live) this.emit("pageerror", error);
     }
     return { added: true, live };
@@ -618,7 +666,10 @@ export class Watcher {
     const { added, live } = this.remember(message, null, `c|${sessionId ?? ""}|${params.executionContextId}|${params.timestamp}|${params.type}|${message.text().slice(0, 200)}`, timestamp);
     if (added && !live && args.some((arg) => arg.objectId && !arg.preview)) {
       const enriching = this.enrich(message, args, sessionId).catch(() => undefined);
-      if (this.replaying) this.enriching.push(enriching);
+      if (this.replaying) {
+        const tracked = enriching.finally(() => this.enriching.delete(tracked));
+        this.enriching.add(tracked);
+      }
     }
   }
 
@@ -648,26 +699,31 @@ export class Watcher {
   }
 
   private onRequest(params: Params, sessionId: string | undefined): void {
-    if (params.type === "Preflight" || String(params.request?.url ?? "").startsWith("data:")) return;
     const key = this.key(params, sessionId);
+    if (params.type === "Preflight" || String(params.request?.url ?? "").startsWith("data:")) {
+      this.skipped.set(key, true);
+      this.pendingRequestExtra.delete(key);
+      this.pendingResponseExtra.delete(key);
+      return;
+    }
     const previous = this.inflight.get(key) ?? null;
+    this.skipped.delete(key);
     if (previous && !params.redirectResponse) previous._fail("net::ERR_ABORTED");
     if (previous && params.redirectResponse) {
-      const redirect = new Response(params.redirectResponse, previous, this.send, true, Boolean(params.redirectHasExtraInfo));
-      this.takeResponseExtra(key, redirect);
-      previous._respond(redirect);
-      this.emit("response", redirect);
-      previous._finish(Number(params.timestamp ?? 0));
-      this.emit("requestfinished", previous);
+      if (previous._canRespond()) {
+        const redirect = new Response(params.redirectResponse, previous, this.send, true, Boolean(params.redirectHasExtraInfo));
+        this.takeResponseExtra(key, redirect);
+        previous._respond(redirect);
+        this.emit("response", redirect);
+      }
+      if (previous._finish(Number(params.timestamp ?? 0))) this.emit("requestfinished", previous);
     }
     const request = new Request(params, sessionId, previous && params.redirectResponse ? previous : null);
     const extra = this.takeQueued(this.pendingRequestExtra, key, (headers) => pathOf(headers) === null || pathOf(headers) === requestPath(request));
     if (extra) request._setExtra(extra);
     request._seq = ++this.requestCount;
     if (sessionId === undefined && request.isNavigationRequest()) {
-      this.documents.delete(String(params.loaderId));
       this.documents.set(String(params.loaderId), request);
-      if (this.documents.size > MAX_DOCUMENTS) this.documents.delete(this.documents.keys().next().value as string);
     }
     this.inflight.set(key, request);
     this.emit("request", request);
@@ -681,17 +737,18 @@ export class Watcher {
 
   private onRequestExtra(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
+    if (this.skipped.has(key)) return;
     const headers: Record<string, unknown> = params.headers ?? {};
     const wirePath = pathOf(headers);
     const request = this.chain(key).find((hop) => !hop._hasExtra() && (hop._response()?._expectsExtra() ?? true) && (wirePath === null || wirePath === requestPath(hop)));
     if (request) request._setExtra(headers);
-    else this.queue(this.pendingRequestExtra, key, headers);
+    else if (!this.recent.has(key)) this.queue(this.pendingRequestExtra, key, headers);
   }
 
   private onResponse(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
     const request = this.inflight.get(key);
-    if (!request) return;
+    if (!request || !request._canRespond()) return;
     const response = new Response(params.response ?? {}, request, this.send, false, Boolean(params.hasExtraInfo));
     this.takeResponseExtra(key, response);
     request._respond(response);
@@ -700,6 +757,7 @@ export class Watcher {
 
   private onResponseExtra(params: Params, sessionId: string | undefined): void {
     const key = this.key(params, sessionId);
+    if (this.skipped.has(key)) return;
     const hops = this.chain(key);
     const waiting = hops.map((hop) => hop._response()).filter((hop): hop is Response => Boolean(hop && hop._expectsExtra() && !hop._hasExtra()));
     const status = typeof params.statusCode === "number" ? params.statusCode : null;
@@ -707,7 +765,7 @@ export class Watcher {
     const moreToCome = hops.length > 0 && !hops[hops.length - 1]._response();
     const response = matching ?? (moreToCome ? undefined : waiting[0]);
     if (response) response._setExtra(params);
-    else this.queue(this.pendingResponseExtra, key, params);
+    else if (!this.recent.has(key)) this.queue(this.pendingResponseExtra, key, params);
   }
 
   private takeResponseExtra(key: string, response: Response): void {
@@ -729,8 +787,7 @@ export class Watcher {
     const request = this.inflight.get(key);
     if (!request) return;
     this.forget(key);
-    request._finish(Number(params.timestamp ?? 0));
-    this.emit("requestfinished", request);
+    if (request._finish(Number(params.timestamp ?? 0))) this.emit("requestfinished", request);
   }
 
   private onFailed(params: Params, sessionId: string | undefined): void {
@@ -738,16 +795,13 @@ export class Watcher {
     const request = this.inflight.get(key);
     if (!request) return;
     this.forget(key);
-    request._fail(String(params.errorText || (params.canceled ? "net::ERR_ABORTED" : "net::ERR_FAILED")));
-    this.emit("requestfailed", request);
+    if (request._fail(String(params.errorText || (params.canceled ? "net::ERR_ABORTED" : "net::ERR_FAILED")))) this.emit("requestfailed", request);
   }
 
   private forget(key: string): void {
     const request = this.inflight.get(key);
     if (request) {
-      this.recent.delete(key);
       this.recent.set(key, request);
-      if (this.recent.size > MAX_RECENT_REQUESTS) this.recent.delete(this.recent.keys().next().value as string);
     }
     this.inflight.delete(key);
     this.pendingRequestExtra.delete(key);
@@ -756,15 +810,15 @@ export class Watcher {
 
   private queue<T>(map: Map<string, T[]>, key: string, value: T): void {
     const list = map.get(key) ?? [];
-    list.push(value);
-    if (list.length > 20) list.shift();
+    pushBounded(list, value, MAX_QUEUED_EXTRAS);
     map.set(key, list);
-    if (map.size > MAX_PENDING_KEYS) map.delete(map.keys().next().value as string);
   }
 
   private onSocketCreated(params: Params, sessionId: string | undefined): void {
     const socket = new WebSocket(String(params.url ?? ""), this.log);
-    this.sockets.set(this.key(params, sessionId), socket);
+    const key = this.key(params, sessionId);
+    this.sockets.get(key)?._emit("close", undefined);
+    this.sockets.set(key, socket);
     this.emit("websocket", socket);
   }
 
