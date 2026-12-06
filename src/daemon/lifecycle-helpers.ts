@@ -89,15 +89,18 @@ export class PendingRequests<T = unknown> {
   }
 }
 
-export async function readJsonIfExists(file: string): Promise<unknown | null> {
-  let text: string;
+export async function readTextIfExists(file: string): Promise<string | null> {
   try {
-    text = await fs.readFile(file, "utf8");
+    return await fs.readFile(file, "utf8");
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   }
-  return JSON.parse(text);
+}
+
+export async function readJsonIfExists(file: string): Promise<unknown | null> {
+  const text = await readTextIfExists(file);
+  return text === null ? null : JSON.parse(text);
 }
 
 export function safeEmit(emitter: EventEmitter, event: string, args: unknown[], onError?: (error: unknown) => void): void {
