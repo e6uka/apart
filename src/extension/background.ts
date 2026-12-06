@@ -1,76 +1,118 @@
+import { SerialQueue, SerialStore, SingleFlight, StateMachine, WaiterSet } from "./worker-helpers";
 import { isReleaseVersion } from "../shared/version";
 import { DEFAULT_PORT, PROFILE_CACHE_NAME, PROFILE_MARKER_PREFIX, PROTOCOL_VERSION, mergeRuns, type CompletedDownload, type DaemonToExt, type ExtRequest, type ExtToDaemon, type RunBrowser, type RunRecord, type TabInfo } from "../shared/protocol";
 
 const ALARM_NAME = "apart-reconnect";
 const GROUP_TITLE = "apart";
 
+type ConnState = "idle" | "probing" | "connecting" | "open" | "welcomed" | "backoff" | "replaced" | "rejected";
+type ConnectOrigin = "auto" | "user";
+
 let socket: WebSocket | null = null;
 let connecting: Promise<void> | null = null;
-let storageQueue: Promise<unknown> = Promise.resolve();
+const storageQueue = new SerialQueue();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
+let handshakeTimer: ReturnType<typeof setTimeout> | null = null;
 let retryAttempt = 0;
+let settingsGeneration = 0;
 const RETRY_DELAYS_MS = [1000, 2000, 3000, 5000, 8000, 13000, 20000];
-const TAB_STATE_KEY = "tabState";
+const HANDSHAKE_TIMEOUT_MS = 10000;
+const TABS_KEY = "tabRecords";
+const REPLACED_KEY = "replaced";
+const STATUS_FOR_STATE: Partial<Record<ConnState, string>> = { welcomed: "connected", backoff: "disconnected", replaced: "replaced", rejected: "rejected" };
 
-class SavedSet extends Set<number> {
-  add(value: number): this {
-    super.add(value);
-    saveTabState();
-    return this;
-  }
-  delete(value: number): boolean {
-    const removed = super.delete(value);
-    if (removed) saveTabState();
-    return removed;
-  }
+const conn = new StateMachine<ConnState>("idle", (next, previous, detail) => {
+  if ((previous === "replaced") !== (next === "replaced")) void chrome.storage.session.set({ [REPLACED_KEY]: next === "replaced" }).catch(() => undefined);
+  const status = STATUS_FOR_STATE[next];
+  if (status) void setStatus(status, detail).catch(() => undefined);
+});
+
+type TabKind = "created" | "reused" | "kept" | "foreign";
+type DebuggerState = "none" | "attaching" | "attached";
+
+interface TabRecord {
+  kind: TabKind;
+  debugger: DebuggerState;
+  agent?: string;
+  agentPid?: number;
+  returnTo?: number;
 }
 
-class SavedMap extends Map<number, number> {
-  set(key: number, value: number): this {
-    super.set(key, value);
-    saveTabState();
-    return this;
-  }
-  delete(key: number): boolean {
-    const removed = super.delete(key);
-    if (removed) saveTabState();
-    return removed;
-  }
+const tabs = new Map<number, TabRecord>();
+const attachFlights = new SingleFlight<number, void>();
+const tabStore = new SerialStore(chrome.storage.session, TABS_KEY, () => [...tabs]);
+
+function saveTabs(): void {
+  tabStore.schedule();
 }
 
-const attachedTabs = new SavedSet();
-const createdTabs = new SavedSet();
-const returnTo = new SavedMap();
+function updateTab(tabId: number, change: (current: TabRecord | undefined) => TabRecord | undefined): void {
+  const next = change(tabs.get(tabId));
+  if (!next || (next.kind === "foreign" && next.debugger === "none")) tabs.delete(tabId);
+  else tabs.set(tabId, next);
+  saveTabs();
+}
 
-function saveTabState(): void {
-  void chrome.storage.session.set({ [TAB_STATE_KEY]: { attached: [...attachedTabs], created: [...createdTabs], returnTo: [...returnTo] } }).catch(() => undefined);
+function dropTab(tabId: number): void {
+  if (tabs.delete(tabId)) saveTabs();
+}
+
+function setDebugger(tabId: number, state: DebuggerState): void {
+  updateTab(tabId, (current) => ({ ...(current ?? { kind: "foreign" }), debugger: state }));
+}
+
+function isOwnedByConnection(tabId: number): boolean {
+  const kind = tabs.get(tabId)?.kind;
+  return kind === "created" || kind === "reused";
+}
+
+function hasActiveTab(): boolean {
+  for (const record of tabs.values()) if (record.debugger !== "none") return true;
+  return false;
+}
+
+function readTabRecord(value: unknown): [number, TabRecord] | null {
+  if (!Array.isArray(value) || typeof value[0] !== "number") return null;
+  const raw = value[1] as Partial<TabRecord> | undefined;
+  const kind = raw?.kind;
+  if (kind !== "created" && kind !== "reused" && kind !== "kept" && kind !== "foreign") return null;
+  const record: TabRecord = { kind, debugger: raw?.debugger === "attached" || raw?.debugger === "attaching" ? raw.debugger : "none", ...agentFields(raw?.agent, raw?.agentPid) };
+  if (typeof raw?.returnTo === "number") record.returnTo = raw.returnTo;
+  return [value[0], record];
 }
 const RECENT_DOWNLOAD_MS = 120000;
-const recentDownloads: { at: number; urls: string[]; result: CompletedDownload | { error: string } }[] = [];
-const downloadWaiters = new Set<{ url: string; settle: (result: CompletedDownload | { error: string }) => void }>();
+type DownloadOutcome = CompletedDownload | { error: string };
+const recentDownloads: { at: number; urls: string[]; result: DownloadOutcome }[] = [];
+const downloadWaiters = new WaiterSet<string, DownloadOutcome>();
 
-function downloadResult(item: chrome.downloads.DownloadItem): CompletedDownload | { error: string } {
+function downloadResult(item: chrome.downloads.DownloadItem): DownloadOutcome {
   if (item.state === "interrupted") return { error: `Download failed: ${item.error ?? "interrupted"}` };
   return { path: item.filename, url: item.finalUrl || item.url, mimeType: item.mime, bytes: item.fileSize };
 }
 
+function pruneRecentDownloads(now: number): void {
+  while (recentDownloads.length && now - recentDownloads[0].at > RECENT_DOWNLOAD_MS) recentDownloads.shift();
+}
+
 function finishDownload(item: chrome.downloads.DownloadItem): void {
-  if (attachedTabs.size === 0) return;
+  if (downloadWaiters.size === 0 && !hasActiveTab()) return;
   const urls = [item.url, item.finalUrl].filter(Boolean);
   const result = downloadResult(item);
   const now = Date.now();
-  while (recentDownloads.length && now - recentDownloads[0].at > RECENT_DOWNLOAD_MS) recentDownloads.shift();
+  pruneRecentDownloads(now);
+  if (downloadWaiters.settleFirst((url) => urls.includes(url), result)) return;
   recentDownloads.push({ at: now, urls, result });
-  for (const waiter of Array.from(downloadWaiters)) {
-    if (!urls.includes(waiter.url)) continue;
-    downloadWaiters.delete(waiter);
-    waiter.settle(result);
-  }
+}
+
+function dropDownloads(reason: string): void {
+  recentDownloads.length = 0;
+  downloadWaiters.settleAll({ error: reason });
 }
 
 function expectDownload(url: string, timeoutMs: number): Promise<CompletedDownload> {
+  pruneRecentDownloads(Date.now());
   const done = recentDownloads.find((entry) => entry.urls.includes(url));
-  const unwrap = (result: CompletedDownload | { error: string }) => {
+  const unwrap = (result: DownloadOutcome) => {
     if ("error" in result) throw new Error(result.error);
     return result;
   };
@@ -78,14 +120,7 @@ function expectDownload(url: string, timeoutMs: number): Promise<CompletedDownlo
     recentDownloads.splice(recentDownloads.indexOf(done), 1);
     return Promise.resolve(done.result).then(unwrap);
   }
-  return new Promise<CompletedDownload | { error: string }>((resolve) => {
-    const waiter = { url, settle: (result: CompletedDownload | { error: string }) => { clearTimeout(timer); resolve(result); } };
-    const timer = setTimeout(() => {
-      downloadWaiters.delete(waiter);
-      resolve({ error: `Download of ${url} did not finish within ${Math.round(timeoutMs / 1000)}s` });
-    }, timeoutMs);
-    downloadWaiters.add(waiter);
-  }).then(unwrap);
+  return downloadWaiters.wait(url, timeoutMs, () => ({ error: `Download of ${url} did not finish within ${Math.round(timeoutMs / 1000)}s` })).then(unwrap);
 }
 
 async function getPort(): Promise<number> {
@@ -98,9 +133,7 @@ async function setStatus(state: string, detail = ""): Promise<void> {
 }
 
 function queueStorage<T>(task: () => Promise<T>): Promise<T> {
-  const next = storageQueue.then(task, task);
-  storageQueue = next.catch(() => undefined);
-  return next;
+  return storageQueue.run(task);
 }
 
 async function historyClearedAt(): Promise<number> {
@@ -207,41 +240,9 @@ function siteOf(url: string | undefined): string | null {
   }
 }
 
-interface KeptTab {
-  tabId: number;
-  agent?: string;
-  agentPid?: number;
-}
-
-function keptTab(tabId: number, agent: unknown, agentPid: unknown): KeptTab {
-  if (typeof agent !== "string" || !agent) return { tabId };
-  return typeof agentPid === "number" && Number.isInteger(agentPid) && agentPid > 1 ? { tabId, agent, agentPid } : { tabId, agent };
-}
-
-async function keptTabs(): Promise<KeptTab[]> {
-  const { keptTabs: stored } = await chrome.storage.session.get("keptTabs").catch(() => ({ keptTabs: [] }));
-  if (!Array.isArray(stored)) return [];
-  return stored.flatMap((entry): KeptTab[] => {
-    if (typeof entry === "number") return [{ tabId: entry }];
-    if (typeof entry?.tabId !== "number") return [];
-    return [keptTab(entry.tabId, entry.agent, entry.agentPid)];
-  });
-}
-
-function updateKeptTabs(change: (tabs: KeptTab[]) => KeptTab[]): Promise<unknown> {
-  storageQueue = storageQueue.then(async () => {
-    await chrome.storage.session.set({ keptTabs: change(await keptTabs()) });
-  }).catch(() => undefined);
-  return storageQueue;
-}
-
-function forgetKeptTab(tabId: number): Promise<unknown> {
-  return updateKeptTabs((tabs) => tabs.filter((kept) => kept.tabId !== tabId));
-}
-
-async function tabOwners(): Promise<Map<number, KeptTab>> {
-  await storageQueue;
-  return new Map((await keptTabs()).flatMap((kept) => (kept.agent ? [[kept.tabId, kept] as const] : [])));
+function agentFields(agent: unknown, agentPid: unknown): Pick<TabRecord, "agent" | "agentPid"> {
+  if (typeof agent !== "string" || !agent) return {};
+  return typeof agentPid === "number" && Number.isInteger(agentPid) && agentPid > 1 ? { agent, agentPid } : { agent };
 }
 
 async function findReusableTab(url: string, windowId: number, agent: string | undefined): Promise<chrome.tabs.Tab | null> {
@@ -255,36 +256,60 @@ async function findReusableTab(url: string, windowId: number, agent: string | un
       for (const tab of members) if (tab.id !== undefined) candidates.set(tab.id, tab);
     }
   }
-  const kept = await keptTabs();
-  for (const { tabId } of kept) {
+  for (const [tabId, record] of Array.from(tabs)) {
+    if (record.kind !== "kept") continue;
     const tab = await within(chrome.tabs.get(tabId), "tabs.get").catch(() => null);
     if (tab?.id !== undefined && tab.windowId === windowId) candidates.set(tab.id, tab);
   }
-  const owners = new Map(kept.map((entry) => [entry.tabId, entry.agent]));
   return Array.from(candidates.values())
-    .filter((tab) => !attachedTabs.has(tab.id!) && !createdTabs.has(tab.id!) && siteOf(tab.url || tab.pendingUrl) === site)
     .filter((tab) => {
-      const owner = owners.get(tab.id!);
-      return owner === undefined || owner === agent;
+      const record = tabs.get(tab.id!);
+      if (record && (record.kind !== "kept" || record.debugger !== "none")) return false;
+      return record?.agent === undefined || record.agent === agent;
     })
+    .filter((tab) => siteOf(tab.url || tab.pendingUrl) === site)
     .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0] ?? null;
 }
 
+function attachTab(tabId: number, requester: WebSocket): Promise<void> {
+  const start = (): Promise<void> => {
+    setDebugger(tabId, "attaching");
+    return chrome.debugger.attach({ tabId }, "1.3").then(async () => {
+      if (socket !== requester) {
+        setDebugger(tabId, "none");
+        await chrome.debugger.detach({ tabId }).catch(() => undefined);
+        return;
+      }
+      setDebugger(tabId, "attached");
+    }, (error) => {
+      setDebugger(tabId, "none");
+      throw error;
+    });
+  };
+  return (async () => {
+    for (;;) {
+      if (socket !== requester) throw new Error("The connection closed before the debugger attached");
+      if (tabs.get(tabId)?.debugger === "attached") return;
+      await attachFlights.run(tabId, start);
+    }
+  })();
+}
+
 async function detachTab(tabId: number): Promise<void> {
-  if (!attachedTabs.has(tabId)) return;
-  attachedTabs.delete(tabId);
+  await attachFlights.get(tabId)?.catch(() => undefined);
+  if (!tabs.has(tabId) || tabs.get(tabId)?.debugger === "none") return;
+  setDebugger(tabId, "none");
   await chrome.debugger.detach({ tabId }).catch(() => undefined);
 }
 
 async function restorePreviousTab(tabId: number): Promise<void> {
-  let previous = returnTo.get(tabId);
+  let previous = tabs.get(tabId)?.returnTo;
   const seen = new Set<number>([tabId]);
-  while (previous !== undefined && createdTabs.has(previous) && !seen.has(previous)) {
+  while (previous !== undefined && isOwnedByConnection(previous) && !seen.has(previous)) {
     seen.add(previous);
-    previous = returnTo.get(previous);
+    previous = tabs.get(previous)?.returnTo;
   }
-  returnTo.delete(tabId);
-  if (previous === undefined || createdTabs.has(previous)) return;
+  if (previous === undefined || isOwnedByConnection(previous)) return;
   const closing = await chrome.tabs.get(tabId).catch(() => null);
   if (!closing?.active) return;
   await chrome.tabs.update(previous, { active: true }).catch(() => undefined);
@@ -292,32 +317,50 @@ async function restorePreviousTab(tabId: number): Promise<void> {
 
 async function closeTab(tabId: number): Promise<void> {
   await restorePreviousTab(tabId);
-  createdTabs.delete(tabId);
+  dropTab(tabId);
   await chrome.tabs.remove(tabId).catch(() => undefined);
 }
 
-async function closeCreatedTabs(): Promise<void> {
-  const ids = Array.from(createdTabs).reverse();
-  for (const tabId of ids) await closeTab(tabId);
+async function endConnectionTabs(): Promise<void> {
+  const ids = Array.from(tabs.keys());
+  const created = ids.filter((tabId) => tabs.get(tabId)?.kind === "created").reverse();
+  for (const tabId of ids) {
+    if (tabs.get(tabId)?.kind !== "reused") continue;
+    updateTab(tabId, (record) => record && { kind: "kept", debugger: record.debugger, ...agentFields(record.agent, record.agentPid) });
+  }
+  await Promise.allSettled(ids.map((tabId) => detachTab(tabId)));
+  for (const tabId of created) await closeTab(tabId);
 }
 
-async function detachAll(): Promise<void> {
-  await Promise.allSettled(Array.from(attachedTabs).map((tabId) => detachTab(tabId)));
-}
+const tabsRestored = (async () => {
+  const [stored, replaced] = await Promise.all([
+    tabStore.load(),
+    chrome.storage.session.get(REPLACED_KEY).then((value) => value[REPLACED_KEY] === true, () => false),
+  ]);
+  if (replaced) conn.restore("replaced");
+  for (const entry of Array.isArray(stored) ? stored : []) {
+    const record = readTabRecord(entry);
+    if (record && !tabs.has(record[0])) tabs.set(record[0], record[1]);
+  }
+  await endConnectionTabs();
+  await tabStore.flush();
+  await chrome.storage.session.remove(["tabState", "keptTabs"]).catch(() => undefined);
+})().catch(() => undefined);
 
-async function dispatch(request: ExtRequest): Promise<unknown> {
+async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unknown> {
   const params = (request.params ?? {}) as Record<string, any>;
   switch (request.method) {
     case "tabs.list": {
-      const owners = await tabOwners();
       return (await chrome.tabs.query({})).filter((tab) => tab.id !== undefined).map((tab) => {
-        const owner = owners.get(tab.id!);
-        return owner ? { ...toInfo(tab), agent: owner.agent, ...(owner.agentPid ? { agentPid: owner.agentPid } : {}) } : toInfo(tab);
+        const owner = tabs.get(tab.id!);
+        return owner?.agent ? { ...toInfo(tab), agent: owner.agent, ...(owner.agentPid ? { agentPid: owner.agentPid } : {}) } : toInfo(tab);
       });
     }
     case "tabs.disown": {
       const tabIds = new Set(Array.isArray(params.tabIds) ? params.tabIds.map(Number) : []);
-      await updateKeptTabs((tabs) => tabs.map((kept) => (tabIds.has(kept.tabId) ? { tabId: kept.tabId } : kept)));
+      for (const tabId of tabIds) {
+        updateTab(tabId, (record) => record && (record.kind === "kept" || record.kind === "reused") ? { kind: record.kind, debugger: record.debugger, ...(record.returnTo !== undefined ? { returnTo: record.returnTo } : {}) } : record);
+      }
       return true;
     }
     case "tabs.create": {
@@ -327,8 +370,7 @@ async function dispatch(request: ExtRequest): Promise<unknown> {
       const [previous] = await within(chrome.tabs.query({ active: true, windowId }), "tabs.query").catch(() => [] as chrome.tabs.Tab[]);
       const tab = await within(chrome.tabs.create({ url, active: true, windowId }), "tabs.create", 15000);
       if (tab.id === undefined) throw new Error("The browser did not return a tab id");
-      createdTabs.add(tab.id);
-      if (previous?.id !== undefined) returnTo.set(tab.id, previous.id);
+      updateTab(tab.id, () => ({ kind: "created", debugger: "none", ...(previous?.id !== undefined ? { returnTo: previous.id } : {}) }));
       void groupTab(tab);
       return toInfo(tab);
     }
@@ -339,12 +381,10 @@ async function dispatch(request: ExtRequest): Promise<unknown> {
       const agent = typeof params.agent === "string" && params.agent ? params.agent : undefined;
       const tab = await findReusableTab(url, windowId, agent);
       if (tab?.id === undefined) return null;
-      const [previous] = await within(chrome.tabs.query({ active: true, windowId }), "tabs.query").catch(() => [] as chrome.tabs.Tab[]);
-      const updated = await within(chrome.tabs.update(tab.id, { active: true }), "tabs.update");
-      createdTabs.add(tab.id);
       const reusedId = tab.id;
-      await updateKeptTabs((tabs) => [...tabs.filter((kept) => kept.tabId !== reusedId), keptTab(reusedId, agent, params.agentPid)]);
-      if (previous?.id !== undefined && previous.id !== tab.id) returnTo.set(tab.id, previous.id);
+      const [previous] = await within(chrome.tabs.query({ active: true, windowId }), "tabs.query").catch(() => [] as chrome.tabs.Tab[]);
+      const updated = await within(chrome.tabs.update(reusedId, { active: true }), "tabs.update");
+      updateTab(reusedId, () => ({ kind: "reused", debugger: "none", ...agentFields(agent, params.agentPid), ...(previous?.id !== undefined && previous.id !== reusedId ? { returnTo: previous.id } : {}) }));
       return toInfo(updated ?? tab);
     }
     case "tabs.close": {
@@ -356,9 +396,7 @@ async function dispatch(request: ExtRequest): Promise<unknown> {
     case "tabs.release": {
       const tabId = Number(params.tabId);
       await detachTab(tabId);
-      createdTabs.delete(tabId);
-      returnTo.delete(tabId);
-      await updateKeptTabs((tabs) => [...tabs.filter((kept) => kept.tabId !== tabId), keptTab(tabId, params.agent, params.agentPid)]);
+      updateTab(tabId, () => ({ kind: "kept", debugger: "none", ...agentFields(params.agent, params.agentPid) }));
       return true;
     }
     case "tabs.active": {
@@ -371,14 +409,9 @@ async function dispatch(request: ExtRequest): Promise<unknown> {
       if (tab?.windowId !== undefined) await chrome.windows.update(tab.windowId, { focused: true });
       return true;
     }
-    case "debugger.attach": {
-      const tabId = Number(params.tabId);
-      if (!attachedTabs.has(tabId)) {
-        await chrome.debugger.attach({ tabId }, "1.3");
-        attachedTabs.add(tabId);
-      }
+    case "debugger.attach":
+      await attachTab(Number(params.tabId), requester);
       return true;
-    }
     case "debugger.detach":
       await detachTab(Number(params.tabId));
       return true;
@@ -406,9 +439,12 @@ async function handleMessage(ws: WebSocket, message: DaemonToExt): Promise<void>
   if ("type" in message) {
     if (message.type === "ping") reply(ws, { type: "pong" });
     else if (message.type === "welcome") {
-      retryAttempt = 0;
       await chrome.storage.local.set({ daemon: message.daemon, browser: message.browser ?? null, current: null });
-      await setStatus("connected");
+      if (socket !== ws) return;
+      retryAttempt = 0;
+      clearRetry();
+      clearHandshake();
+      conn.enter("welcomed");
     } else if (message.type === "run-started") await chrome.storage.local.set({ current: message.run });
     else if (message.type === "run-finished") await recordRuns([message.run]);
     else if (message.type === "history") await recordRuns(message.runs);
@@ -417,10 +453,20 @@ async function handleMessage(ws: WebSocket, message: DaemonToExt): Promise<void>
     return;
   }
   try {
-    reply(ws, { id: message.id, ok: true, result: await dispatch(message) });
+    reply(ws, { id: message.id, ok: true, result: await dispatch(message, ws) });
   } catch (error) {
     reply(ws, { id: message.id, ok: false, error: error instanceof Error ? error.message : String(error) });
   }
+}
+
+function clearRetry(): void {
+  if (retryTimer) clearTimeout(retryTimer);
+  retryTimer = null;
+}
+
+function clearHandshake(): void {
+  if (handshakeTimer) clearTimeout(handshakeTimer);
+  handshakeTimer = null;
 }
 
 function scheduleRetry(): void {
@@ -429,18 +475,20 @@ function scheduleRetry(): void {
   retryAttempt += 1;
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    void connect();
+    void connect("auto");
   }, delay);
 }
 
-let replaced = false;
-
-function connect(): Promise<void> {
-  if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) return Promise.resolve();
-  connecting ??= openSocket().finally(() => {
-    connecting = null;
+function connect(origin: ConnectOrigin): Promise<void> {
+  return tabsRestored.then(() => {
+    if (origin === "auto" && conn.is("replaced")) return;
+    if (connecting) return connecting;
+    if (conn.is("connecting", "open", "welcomed")) return;
+    connecting = openSocket().finally(() => {
+      connecting = null;
+    });
+    return connecting;
   });
-  return connecting;
 }
 
 async function daemonAnswers(port: number): Promise<boolean> {
@@ -456,20 +504,21 @@ async function daemonAnswers(port: number): Promise<boolean> {
   }
 }
 
-const tabStateRestored = (async () => {
-  const stored = ((await chrome.storage.session.get(TAB_STATE_KEY).catch(() => ({}))) as Record<string, { attached?: number[]; created?: number[]; returnTo?: [number, number][] } | undefined>)[TAB_STATE_KEY];
-  if (!stored) return;
-  for (const tabId of stored.attached ?? []) attachedTabs.add(tabId);
-  for (const tabId of stored.created ?? []) createdTabs.add(tabId);
-  for (const [tabId, previous] of stored.returnTo ?? []) returnTo.set(tabId, previous);
-  await detachAll();
-  await closeCreatedTabs();
-})().catch(() => undefined);
-
-let settingsGeneration = 0;
+function dropSocket(ws: WebSocket, next: ConnState, detail: string): boolean {
+  if (socket !== ws) return false;
+  socket = null;
+  clearHandshake();
+  if (next !== "backoff") clearRetry();
+  dropDownloads("apart disconnected before the download finished");
+  void endConnectionTabs();
+  void chrome.storage.local.set({ current: null });
+  conn.enter(next, detail);
+  return true;
+}
 
 async function openSocket(): Promise<void> {
-  await tabStateRestored;
+  conn.enter("probing");
+  clearRetry();
   let port: number;
   let answers: boolean;
   let generation: number;
@@ -481,13 +530,22 @@ async function openSocket(): Promise<void> {
   if (!answers) {
     void chrome.storage.local.set({ current: null });
     scheduleRetry();
-    await setStatus("disconnected", `No daemon answered on port ${port}.`);
+    conn.enter("backoff", `No daemon answered on port ${port}.`);
     return;
   }
   const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`);
   socket = ws;
+  conn.enter("connecting");
+  handshakeTimer = setTimeout(() => {
+    if (!dropSocket(ws, "backoff", `The daemon on port ${port} did not finish the handshake.`)) return;
+    ws.close();
+    scheduleRetry();
+  }, HANDSHAKE_TIMEOUT_MS);
   ws.onopen = () => {
+    if (socket !== ws) return;
+    conn.enter("open");
     void Promise.all([historyClearedAt(), chosenName(), markedProfileId().catch(() => undefined)]).then(([clearedAt, name, profile]) => {
+      if (socket !== ws) return;
       ws.send(JSON.stringify({
         type: "hello",
         version: PROTOCOL_VERSION,
@@ -500,6 +558,7 @@ async function openSocket(): Promise<void> {
     });
   };
   ws.onmessage = (event) => {
+    if (socket !== ws) return;
     let parsed: DaemonToExt;
     try {
       parsed = JSON.parse(String(event.data)) as DaemonToExt;
@@ -509,36 +568,19 @@ async function openSocket(): Promise<void> {
     void handleMessage(ws, parsed);
   };
   ws.onclose = (event) => {
-    if (socket !== ws) return;
-    socket = null;
-    replaced = event.code === 1012;
-    void detachAll();
-    void closeCreatedTabs();
-    const state = event.code === 1012 ? "replaced" : event.code === 4003 ? "rejected" : "disconnected";
-    void chrome.storage.local.set({ current: null });
-    if (event.code !== 1012 && event.code !== 4003) scheduleRetry();
-    void setStatus(state, event.reason || `No daemon answered on port ${port}.`);
+    const next: ConnState = event.code === 1012 ? "replaced" : event.code === 4003 ? "rejected" : "backoff";
+    if (!dropSocket(ws, next, event.reason || `No daemon answered on port ${port}.`)) return;
+    if (next === "backoff") scheduleRetry();
   };
   ws.onerror = () => undefined;
 }
 
 function reconnect(): void {
   settingsGeneration += 1;
-  replaced = false;
-  if (socket) {
-    const current = socket;
-    socket = null;
-    current.close(1000, "settings changed");
-    void detachAll();
-    void closeCreatedTabs();
-    void chrome.storage.local.set({ current: null });
-  }
-  void connect();
-}
-
-async function reconnectUnlessReplaced(): Promise<void> {
-  if (replaced || ((await chrome.storage.local.get("status")).status as { state?: string } | undefined)?.state === "replaced") return;
-  await connect();
+  clearRetry();
+  const current = socket;
+  if (current && dropSocket(current, "idle", "")) current.close(1000, "settings changed");
+  void connect("user");
 }
 
 async function ensureAlarm(): Promise<void> {
@@ -548,15 +590,15 @@ async function ensureAlarm(): Promise<void> {
 
 chrome.runtime.onInstalled.addListener((details) => {
   void ensureAlarm();
-  void connect();
+  void connect("auto");
   if (details.reason === "install") void chrome.runtime.openOptionsPage();
 });
 chrome.runtime.onStartup.addListener(() => {
   void ensureAlarm();
-  void connect();
+  void connect("auto");
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_NAME) void reconnectUnlessReplaced();
+  if (alarm.name === ALARM_NAME) void connect("auto");
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
@@ -566,8 +608,7 @@ chrome.storage.onChanged.addListener((changes, area) => {
 });
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "apart:connect") {
-    replaced = false;
-    void connect().then(() => sendResponse({ ok: true }), (error) => sendResponse({ ok: false, error: String(error) }));
+    void connect("user").then(() => sendResponse({ ok: true }), (error) => sendResponse({ ok: false, error: String(error) }));
     return true;
   }
   if (message?.type === "apart:set-default-browser" || message?.type === "apart:set-keep-tabs" || message?.type === "apart:set-overlay") {
@@ -594,15 +635,12 @@ chrome.downloads?.onChanged.addListener((delta) => {
 });
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
-  attachedTabs.delete(source.tabId);
+  setDebugger(source.tabId, "none");
   send({ type: "detached", tabId: source.tabId, reason });
 });
 chrome.tabs.onRemoved.addListener((tabId) => {
-  createdTabs.delete(tabId);
-  returnTo.delete(tabId);
-  attachedTabs.delete(tabId);
-  void forgetKeptTab(tabId);
+  dropTab(tabId);
 });
 
 void ensureAlarm();
-void connect();
+void connect("auto");
