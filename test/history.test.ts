@@ -69,3 +69,22 @@ describe("config", () => {
     expect((await readConfig(file)).overlay).toBe(true);
   });
 });
+
+describe("RunHistory failures", () => {
+  it("does not treat an unreadable file as empty history", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "apart-history-"));
+    const history = new RunHistory(dir);
+    await expect(history.add(run("a", 1))).rejects.toThrow();
+    await expect(history.list()).rejects.toThrow();
+  });
+
+  it("keeps memory in step with disk when saving fails", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "apart-history-"));
+    const file = path.join(dir, "runs.json");
+    const history = new RunHistory(file);
+    await history.add(run("a", 1));
+    const missing = new RunHistory(path.join(dir, "gone", "runs.json"));
+    await expect(missing.add(run("b", 2))).rejects.toThrow();
+    expect((await missing.list()).map((item) => item.id)).toEqual([]);
+  });
+});
