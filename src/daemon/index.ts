@@ -107,10 +107,10 @@ export async function runDaemon(options: { port: number; version: string; checkU
   const cleanup = () => cleanupFlight.run("cleanup", async (): Promise<void> => {
     phase = "stopping";
     log("shutting down");
+    if (wroteEndpoint) await removeEndpoint(endpoint).catch(() => undefined);
     if (server?.listening) server.close();
     bridge.close();
     await headless.close().catch(() => undefined);
-    if (wroteEndpoint) await removeEndpoint(endpoint).catch(() => undefined);
     if (wrotePid) await fs.rm(PID_PATH, { force: true }).catch(() => undefined);
   });
   const shutdown = async (code = 0): Promise<void> => {
