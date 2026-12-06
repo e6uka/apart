@@ -6,6 +6,7 @@ import type { BrowserBackend } from "./backend";
 import { ExtensionBridge, type ExtensionConnection } from "./bridge";
 import { openBrowser, profileOpen, ProfileNames } from "./profiles";
 import { HeadlessBrowser } from "./headless";
+import { singleFlight } from "./lifecycle-helpers";
 import { RunHistory } from "./history";
 import { runScript } from "./runner";
 import { browserLabel } from "../shared/browsers";
@@ -73,6 +74,8 @@ function write(socket: net.Socket, message: CliMessage): void {
   if (!socket.destroyed) socket.write(`${JSON.stringify(message)}\n`);
 }
 
+type DaemonPhase = "starting" | "running" | "stopping";
+
 export async function runDaemon(options: { port: number; version: string; checkUpdates?: boolean }): Promise<void> {
   const startedAt = Date.now();
   await fs.mkdir(APART_HOME, { recursive: true, mode: 0o700 });
@@ -96,6 +99,26 @@ export async function runDaemon(options: { port: number; version: string; checkU
   let config = await readConfig();
   const headless = new HeadlessBrowser({ profileDir: HEADLESS_PROFILE_DIR, log });
   let latestVersion: string | null = null;
+  let phase: DaemonPhase = "starting";
+  let server: net.Server | null = null;
+  let wroteEndpoint = false;
+  let wrotePid = false;
+  const cleanup = singleFlight(async (): Promise<void> => {
+    phase = "stopping";
+    log("shutting down");
+    if (server?.listening) server.close();
+    bridge.close();
+    await headless.close().catch(() => undefined);
+    if (wroteEndpoint) await removeEndpoint(endpoint).catch(() => undefined);
+    if (wrotePid) await fs.rm(PID_PATH, { force: true }).catch(() => undefined);
+  });
+  const shutdown = async (code = 0): Promise<void> => {
+    await cleanup();
+    process.exit(code);
+  };
+  process.on("exit", () => headless.kill());
+  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown());
   const configMessage = () => ({ type: "config" as const, defaultBrowser: config.defaultBrowser, keepTabs: config.keepTabs, overlay: config.overlay, browsers: bridge.browsers().map((item) => item.name), families: Array.from(new Set(bridge.browsers().map((item) => item.family))), latestVersion });
   const announceConfig = async (): Promise<void> => {
     config = await readConfig();
@@ -145,7 +168,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
       ? `port ${options.port} is already in use, by another apart daemon or another program; stop it or start this one with --port <number>`
       : `could not listen on port ${options.port}: ${error instanceof Error ? error.message : String(error)}`;
     log(`startup failed: ${reason}`);
-    process.exit(1);
+    await shutdown(1);
   }
   log(`listening for the extension on ws://127.0.0.1:${options.port}/ext`);
   if (options.checkUpdates) {
@@ -182,6 +205,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
 
   const handleRun = async (socket: net.Socket, request: Extract<CliRequest, { type: "run" }>, browser: string, signal: AbortSignal): Promise<void> => {
     if (signal.aborted) return;
+    if (refuseUnlessRunning(socket, "")) return;
     const runDir = path.join(RUNS_DIR, `${new Date().toISOString().replace(/[:.]/g, "-")}-${randomBytes(3).toString("hex")}`);
     await fs.mkdir(runDir, { recursive: true });
     config = await readConfig();
@@ -189,6 +213,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
     let target: ExtensionConnection | undefined;
     if (isHeadless(browser)) {
       try {
+        if (refuseUnlessRunning(socket, runDir)) return;
         await headless.acquire();
       } catch (error) {
         write(socket, { type: "done", ok: false, error: error instanceof Error ? error.message : String(error), elapsedMs: 0, runDir });
@@ -253,17 +278,13 @@ export async function runDaemon(options: { port: number; version: string; checkU
     }
   };
 
-  const shutdown = async (): Promise<void> => {
-    log("shutting down");
-    bridge.close();
-    await headless.close().catch(() => undefined);
-    server.close();
-    await removeEndpoint(endpoint);
-    await fs.rm(PID_PATH, { force: true });
-    process.exit(0);
+  const refuseUnlessRunning = (socket: net.Socket, runDir: string): boolean => {
+    if (phase === "running") return false;
+    write(socket, { type: "done", ok: false, error: phase === "stopping" ? "The apart daemon is shutting down. Run the script again in a moment." : "The apart daemon is still starting. Run the script again in a moment.", elapsedMs: 0, runDir });
+    return true;
   };
 
-  const server = net.createServer((socket) => {
+  const connections = net.createServer((socket) => {
     const gone = new AbortController();
     socket.on("close", () => gone.abort());
     let buffer = "";
@@ -301,6 +322,10 @@ export async function runDaemon(options: { port: number; version: string; checkU
           void shutdown();
         } else if (request.type === "run") {
           admission = admission.then(async () => {
+            if (phase !== "running") {
+              refuseUnlessRunning(socket, "");
+              return;
+            }
             const browser = isBrowser(request.browser) ? request.browser : (await readConfig()).defaultBrowser;
             const next = (queues.get(browser) ?? Promise.resolve())
               .then(() => handleRun(socket, request, browser, gone.signal))
@@ -311,6 +336,8 @@ export async function runDaemon(options: { port: number; version: string; checkU
             void next.then(() => {
               if (queues.get(browser) === next) queues.delete(browser);
             });
+          }).catch((error) => {
+            write(socket, { type: "done", ok: false, error: error instanceof Error ? error.message : String(error), elapsedMs: 0, runDir: "" });
           });
         }
       }
@@ -318,17 +345,23 @@ export async function runDaemon(options: { port: number; version: string; checkU
     socket.on("error", () => undefined);
   });
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(endpoint, () => resolve());
-  });
-  if (IS_WINDOWS) await writePrivate(PIPE_RECORD_PATH, JSON.stringify({ pipe: endpoint, pid: process.pid }));
-  else await fs.chmod(SOCKET_PATH, 0o600);
-  await fs.writeFile(PID_PATH, String(process.pid));
+  server = connections;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      connections.once("error", reject);
+      connections.listen(endpoint, () => resolve());
+    });
+    wroteEndpoint = true;
+    if (IS_WINDOWS) await writePrivate(PIPE_RECORD_PATH, JSON.stringify({ pipe: endpoint, pid: process.pid }));
+    else await fs.chmod(SOCKET_PATH, 0o600);
+    await fs.writeFile(PID_PATH, String(process.pid));
+    wrotePid = true;
+  } catch (error) {
+    log(`startup failed: ${error instanceof Error ? error.message : String(error)}`);
+    await cleanup();
+    throw error;
+  }
+  phase = "running";
   log(`accepting CLI connections on ${endpoint}`);
-
-  process.on("exit", () => headless.kill());
-  process.on("SIGTERM", () => void shutdown());
-  process.on("SIGINT", () => void shutdown());
   void pruneRuns();
 }
