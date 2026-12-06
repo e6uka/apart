@@ -217,8 +217,7 @@ describe("extension worker", () => {
     await settle();
     harness.finished.set(1, { id: 1, url: "https://x.test/f", state: "complete", filename: "/tmp/1", mime: "text/plain", fileSize: 1 });
     harness.downloadChanged[0]({ id: 1, state: { current: "complete" } });
-    await settle();
-    expect(ws.sent.find((message) => message.id === 1)?.ok).toBe(true);
+    await vi.waitFor(() => expect(ws.sent.find((message) => message.id === 1)?.ok).toBe(true));
   });
 
   it("rejects pending download waiters when the connection drops", async () => {
