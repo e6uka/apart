@@ -320,7 +320,7 @@ export function createSetting(config: SettingConfig): Setting {
   const markValid = () => {
     field?.removeAttribute("aria-invalid");
     field?.removeAttribute("aria-describedby");
-    label?.style.removeProperty("color");
+    label?.classList.remove("invalid");
     detail?.remove();
     detail = null;
   };
@@ -362,7 +362,7 @@ export function createSetting(config: SettingConfig): Setting {
       field.after(detail);
       field.setAttribute("aria-invalid", "true");
       field.setAttribute("aria-describedby", detail.id);
-      label?.style.setProperty("color", "var(--error)");
+      label?.classList.add("invalid");
       field.focus();
     },
   };
