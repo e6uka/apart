@@ -8,6 +8,7 @@ import type { CompletedDownload } from "../shared/protocol";
 import { diffTrees } from "./diff";
 import { keyDescriptor } from "./keys";
 import { RunControl } from "./control";
+import { BoundedSet, Epochs, SerialQueue, SingleFlight, WaiterSet, withTimeout } from "./page-helpers";
 import { CONSOLE_EVENTS, NETWORK_ENABLE_PARAMS, NETWORK_EVENTS, requestMatcher, Watcher, type ConsoleMessage, type Request as NetworkRequest, type Response as NetworkResponse, type WatchEvent } from "./watch";
 
 export type Ownership = "owned" | "borrowed";
@@ -40,7 +41,20 @@ type CdpParams = Record<string, unknown>;
 type WaitState = "attached" | "detached" | "visible" | "hidden";
 type PageEvent = "dialog" | "download" | WatchEvent;
 type Listener = (value: any) => unknown;
-type DownloadMode = "direct" | "relay" | null;
+type DownloadSink = { kind: "none" } | { kind: "relay" } | { kind: "direct"; staging: string };
+type Phase = "live" | "closing" | "closed";
+type EndReason = "closed" | "released" | "detached";
+type LoadScope = "pending" | "current" | "document" | "same-document" | "any";
+interface LoadWaiter {
+  state: "load" | "domcontentloaded";
+  scope: LoadScope;
+  committed: boolean;
+  sameDocument: boolean;
+  loaded: boolean;
+  domLoaded: boolean;
+  settle: () => void;
+  fail: (error: Error) => void;
+}
 type LoadState = "load" | "domcontentloaded" | "networkidle";
 type WaitUntil = LoadState | "commit";
 export interface FrameContext { frameId: string; sessionId?: string }
@@ -103,6 +117,8 @@ const MAX_FRAME_DEPTH = 4;
 const CHILD_FRAME_MAX_ENTRIES = 500;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const OVERLAY_TICK_MS = 400;
+const OVERLAY_EVAL_TIMEOUT_MS = 5000;
+const RECENT_DOWNLOADS = 256;
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const FRAME_MARKER = /^(\s*)- @@frame:(f\d+)@@$/;
 const REF_IN_FRAME = /^(?:\[ref=)?(f\d+)e\d+\]?$/;
@@ -305,7 +321,10 @@ export class Page {
   private frameByRef = new Map<string, string>();
   private nextFrameRef = 1;
   private worlds = new Map<string, number>();
-  private pendingWorlds = new Map<string, Promise<number>>();
+  private pendingWorlds = new SingleFlight<string, number>();
+  private worldEpochs = new Epochs();
+  private frameRefreshSeq = 0;
+  private frameAppliedSeq = 0;
   private overlayTimer: NodeJS.Timeout | null = null;
   private overlaySyncing = false;
   private overlayOff: (() => void) | null = null;
@@ -314,22 +333,23 @@ export class Page {
   private downloadSaves: Promise<unknown> = Promise.resolve();
   private actionDepth = 0;
   private heldInputs = new Set<string>();
-  private closing = false;
+  private phase: Phase = "live";
+  private endReason: EndReason = "closed";
   private childSessions = new Map<string, string>();
   private workerSessions = new Set<string>();
   private offline = false;
   private listeners = new Map<PageEvent, Set<Listener>>();
-  private downloadMode: DownloadMode = null;
-  private downloadStaging: string | null = null;
+  private downloadSink: DownloadSink = { kind: "none" };
   private downloads = new Map<string, { settle: (source: string | Error) => void }>();
+  private seenDownloads = new BoundedSet<string>(RECENT_DOWNLOADS);
   private lastTree: string | null = null;
   private readonly watch: Watcher;
   private watchReady: Promise<void> = Promise.resolve();
+  private watchQueue = new SerialQueue();
   private consoleReaders = 0;
-  private loadWaiters = new Map<() => void, (error: Error) => void>();
-  private domWaiters = new Set<() => void>();
+  private loadWaiters = new WaiterSet<LoadWaiter>();
+  private abortWaiters = new WaiterSet<{ fail: (error: Error) => void }>();
   private mainLoaderId: string | null = null;
-  private detached = false;
   private readonly unsubscribe: () => void;
 
   private constructor(
@@ -395,18 +415,29 @@ export class Page {
     const timeout = opts.timeout ?? DEFAULT_TIMEOUT_MS;
     this.listenersFor(event);
     const waiting = new Promise((resolve, reject) => {
-      const cancel = this.control.timer(timeout, () => {
+      if (this.phase === "closed") {
+        reject(this.closedError(`while waiting for a ${event}`));
+        return;
+      }
+      let cancel: () => void = () => undefined;
+      const finish = () => {
+        cancel();
+        this.abortWaiters.delete(waiter);
         this.off(event, listener);
-        reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for a ${event}`));
-      });
+      };
+      const waiter = { fail: (error: Error) => {
+        finish();
+        reject(error);
+      } };
       const listener: Listener = async (value) => {
         if (opts.predicate && !(await opts.predicate(value))) return;
-        cancel();
-        this.off(event, listener);
+        finish();
         resolve(value);
       };
       (listener as Listener & { passive?: boolean }).passive = true;
+      this.abortWaiters.add(waiter);
       this.on(event, listener);
+      cancel = this.control.timer(timeout, () => waiter.fail(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for a ${event}`)));
     });
     waiting.catch(() => undefined);
     return waiting;
@@ -450,18 +481,26 @@ export class Page {
   }
 
   isClosed(): boolean {
-    return this.detached;
+    return this.phase === "closed";
   }
 
   async send<T = Record<string, any>>(method: string, params: CdpParams = {}, sessionId?: string): Promise<T> {
-    if (this.detached) throw new Error(`Tab ${this.targetId} is closed`);
-    if (method === "Input.dispatchMouseEvent" || method === "Input.dispatchKeyEvent") this.trackHeld(method, params, sessionId);
+    if (this.phase === "closed") throw new Error(`Tab ${this.targetId} is closed`);
     if (method === "Input.dispatchMouseEvent" && !sessionId && params.type !== "mouseWheel") this.lastMouse = { x: Number(params.x) || 0, y: Number(params.y) || 0 };
-    if (method === "Input.dispatchMouseEvent" && this.overlayTimer) {
+    if (method === "Input.dispatchMouseEvent" && this.overlayLive()) {
       if (params.type === "mousePressed") await this.showPointer(params, sessionId, true);
       else if (params.type === "mouseMoved") void this.showPointer(params, sessionId, false);
     }
-    return this.bridge.request<T>("debugger.send", { tabId: this.tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+    const request = () => this.bridge.request<T>("debugger.send", { tabId: this.tabId, method, params, ...(sessionId ? { sessionId } : {}) });
+    const held = method === "Input.dispatchMouseEvent" || method === "Input.dispatchKeyEvent" ? this.heldChange(method, params, sessionId) : null;
+    if (!held) return request();
+    try {
+      const result = await request();
+      if (held.press) this.heldInputs.add(held.key);
+      return result;
+    } finally {
+      if (!held.press) this.heldInputs.delete(held.key);
+    }
   }
 
   _sendToTarget<T = Record<string, any>>(method: string, params: CdpParams = {}): Promise<T> {
@@ -476,7 +515,7 @@ export class Page {
     const deadline = this.control.now() + timeout;
     const tracking = await this.trackNetwork();
     const mark = this.watch.requestMark();
-    const load = this.waitForLoad(timeout, `navigation to ${url}`, waitUntil === "domcontentloaded" ? "domcontentloaded" : "load");
+    const load = this.waitForLoad(timeout, `navigation to ${url}`, waitUntil === "domcontentloaded" ? "domcontentloaded" : "load", "pending");
     const result = await this.send<{ loaderId?: string; errorText?: string }>("Page.navigate", { url, ...(options.referer ? { referrer: options.referer } : {}) }).catch((error) => {
       load.cancel();
       throw error;
@@ -486,16 +525,19 @@ export class Page {
       throw new Error(`Navigation to ${url} failed: ${result.errorText}`);
     }
     this.currentUrl = url;
-    this.worlds.clear();
+    this.forgetAllWorlds();
     if (waitUntil === "commit") load.cancel();
-    else await load.promise;
+    else {
+      load.expect(result.loaderId ? "document" : "same-document", Boolean(result.loaderId));
+      await load.promise;
+    }
     if (waitUntil === "networkidle") await this.waitForNetworkIdle(mark, deadline, `the network to go idle after navigating to ${url}`);
     return tracking && result.loaderId ? this.documentResponse(result.loaderId, deadline) : null;
   }
 
   async reload(options: { timeout?: number; waitUntil?: LoadState } = {}): Promise<NetworkResponse | null> {
     await this.gate();
-    return this.navigateAndWait("reload", options, () => this.send("Page.reload"));
+    return this.navigateAndWait("reload", options, "document", () => this.send("Page.reload"));
   }
 
   async goBack(options: { timeout?: number; waitUntil?: LoadState } = {}): Promise<NetworkResponse | null> {
@@ -539,8 +581,10 @@ export class Page {
   async setOffline(offline: boolean): Promise<void> {
     this.offline = Boolean(offline);
     void this.syncOverlay();
-    await this.applyOffline(undefined);
-    await Promise.all([...this.childSessions.keys(), ...this.workerSessions].map((sessionId) => this.applyOffline(sessionId).catch(() => undefined)));
+    await this.watchQueue.run(async () => {
+      await this.applyOffline(undefined);
+      await Promise.all([...this.childSessions.keys(), ...this.workerSessions].map((sessionId) => this.applyOffline(sessionId).catch(() => undefined)));
+    });
   }
 
   isOffline(): boolean {
@@ -562,14 +606,17 @@ export class Page {
   }
 
   private syncWatch(): void {
-    if (this.detached || this.closing) return;
-    const count = (events: WatchEvent[]) => events.reduce((total, event) => total + (this.listeners.get(event)?.size ?? 0), 0);
-    const steps: Promise<void>[] = [];
-    const wantConsole = count(CONSOLE_EVENTS) > 0 || this.consoleReaders > 0;
-    if (wantConsole !== this.watch.consoleOn) steps.push(this.watch.setConsole(wantConsole, this.watchSessions()));
-    if (count(NETWORK_EVENTS) > 0 && !this.watch.networkOn) steps.push(this.watch.startNetwork(this.watchSessions()));
+    if (this.phase !== "live") return;
     const logged = (step: Promise<void>) => step.catch((error) => this.log(`[watching the console or network failed: ${error instanceof Error ? error.message : String(error)}]`));
-    if (steps.length) this.watchReady = Promise.all([this.watchReady, ...steps.map(logged)]).then(() => undefined);
+    this.watchReady = logged(this.watchQueue.run(async () => {
+      if (this.phase !== "live") return;
+      const count = (events: WatchEvent[]) => events.reduce((total, event) => total + (this.listeners.get(event)?.size ?? 0), 0);
+      const steps: Promise<void>[] = [];
+      const wantConsole = count(CONSOLE_EVENTS) > 0 || this.consoleReaders > 0;
+      if (wantConsole !== this.watch.consoleOn) steps.push(logged(this.watch.setConsole(wantConsole, this.watchSessions())));
+      if (count(NETWORK_EVENTS) > 0 && !this.watch.networkOn) steps.push(logged(this.watch.startNetwork(this.watchSessions())));
+      await Promise.all(steps);
+    }));
   }
 
   private async readConsole(): Promise<void> {
@@ -596,10 +643,16 @@ export class Page {
     const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
     const deadline = this.control.now() + timeout;
     if (wanted === "networkidle" && !(await this.trackNetwork())) throw new Error("Cannot wait for networkidle: Chrome refused to report network activity for this tab");
-    const ready = (await this.evaluate("document.readyState")) as string;
-    if (!(ready === "complete" || (wanted === "domcontentloaded" && ready === "interactive"))) {
-      await this.waitForLoad(timeout, `load state ${wanted}`, wanted === "domcontentloaded" ? "domcontentloaded" : "load").promise;
+    const load = this.waitForLoad(timeout, `load state ${wanted}`, wanted === "domcontentloaded" ? "domcontentloaded" : "load", "current");
+    let ready: string;
+    try {
+      ready = (await this.evaluate("document.readyState")) as string;
+    } catch (error) {
+      load.cancel();
+      throw error;
     }
+    if (ready === "complete" || (wanted === "domcontentloaded" && ready === "interactive")) load.cancel();
+    else await load.promise;
     if (wanted === "networkidle") await this.waitForNetworkIdle(this.watch.documentMark(this.mainLoaderId), deadline, "load state networkidle");
   }
 
@@ -610,6 +663,7 @@ export class Page {
       : (url: string) => url === pattern || globToRegExp(String(pattern)).test(url);
     const deadline = this.control.now() + timeout;
     while (!matcher(this.currentUrl)) {
+      if (this.phase === "closed") throw this.closedError(`while waiting for URL ${String(pattern)}`);
       if (this.control.now() > deadline) throw new TimeoutError(`Timeout ${timeout}ms exceeded waiting for URL ${String(pattern)} (current: ${this.currentUrl})`);
       await sleep(100);
     }
@@ -695,7 +749,7 @@ export class Page {
       params.clip = { x: 0, y: 0, width: Math.ceil(size.width), height: Math.min(Math.ceil(size.height), 16384), scale: 1 };
     }
     await this.gate();
-    const hidden = this.overlayTimer ? await this.evalInWorld("__apart.ui.hide()", true).then(() => true, () => false) : false;
+    const hidden = this.overlayLive() ? await this.evalInWorld("__apart.ui.hide()", true).then(() => true, () => false) : false;
     let data: string;
     try {
       ({ data } = await this.send<{ data: string }>("Page.captureScreenshot", params));
@@ -773,30 +827,43 @@ export class Page {
   }
 
   async close(): Promise<void> {
-    if (this.detached || this.closing) return;
-    this.closing = true;
+    if (this.phase !== "live") return;
+    this.phase = "closing";
     if (this.ownership === "borrowed") {
       await this.restoreOnline();
       await this.stopOverlay(true);
     } else await this.stopOverlay(false);
-    this.detached = true;
-    this.unsubscribe();
-    this.abandonLoadWaiters(`Tab ${this.targetId} closed before the page loaded`);
-    this.failDownloads(new Error("The tab closed before the download finished"));
+    if (this.isClosed()) return;
+    this.teardown("closed");
     if (this.ownership === "owned") await this.bridge.request("tabs.close", { tabId: this.tabId }).catch(() => undefined);
     else await this.bridge.request("debugger.detach", { tabId: this.tabId }).catch(() => undefined);
   }
 
   async leaveOpen(agent?: string, agentPid?: number): Promise<void> {
-    if (this.detached || this.closing) return;
-    this.closing = true;
+    if (this.phase !== "live") return;
+    this.phase = "closing";
     await this.restoreOnline();
     await this.stopOverlay(true);
-    this.detached = true;
-    this.unsubscribe();
-    this.abandonLoadWaiters(`Tab ${this.targetId} was released before the page loaded`);
-    this.failDownloads(new Error("The script ended before the download finished"));
+    if (this.isClosed()) return;
+    this.teardown("released");
     await this.bridge.request("tabs.release", { tabId: this.tabId, ...(agent ? { agent } : {}), ...(agent && agentPid ? { agentPid } : {}) }).catch(() => undefined);
+  }
+
+  private teardown(reason: EndReason): void {
+    if (this.phase === "closed") return;
+    this.phase = "closed";
+    this.endReason = reason;
+    this.haltOverlay();
+    this.unsubscribe();
+    this.heldInputs.clear();
+    if (this.control.pausedBy(this) && this.control.resume()) this.log("[resumed: the paused tab closed]");
+    this.loadWaiters.failAll(this.closedError("before the page loaded"));
+    this.abortWaiters.failAll(this.closedError("while waiting"));
+    this.failDownloads(new Error(reason === "released" ? "The script ended before the download finished" : "The tab closed before the download finished"));
+  }
+
+  private closedError(what: string): Error {
+    return new Error(this.endReason === "released" ? `Tab ${this.targetId} was released ${what}` : `Tab ${this.targetId} closed ${what}`);
   }
 
   async pressKey(key: string): Promise<void> {
@@ -829,7 +896,7 @@ export class Page {
   }
 
   async gate(): Promise<boolean> {
-    if (this.closing || this.detached) throw new Error(`Tab ${this.targetId} is closed`);
+    if (this.phase !== "live") throw new Error(`Tab ${this.targetId} is closed`);
     return this.control.gate();
   }
 
@@ -847,10 +914,15 @@ export class Page {
     await this.gate();
   }
 
-  private trackHeld(method: string, params: CdpParams, sessionId: string | undefined): void {
+  private heldChange(method: string, params: CdpParams, sessionId: string | undefined): { key: string; press: boolean } | null {
     const key = method === "Input.dispatchMouseEvent" ? `mouse:${sessionId ?? ""}:${String(params.button ?? "left")}` : `key:${String(params.code ?? params.key ?? "")}`;
-    if (params.type === "mousePressed" || params.type === "keyDown" || params.type === "rawKeyDown") this.heldInputs.add(key);
-    else if (params.type === "mouseReleased" || params.type === "keyUp") this.heldInputs.delete(key);
+    if (params.type === "mousePressed" || params.type === "keyDown" || params.type === "rawKeyDown") return { key, press: true };
+    if (params.type === "mouseReleased" || params.type === "keyUp") return { key, press: false };
+    return null;
+  }
+
+  private overlayLive(): boolean {
+    return this.overlayTimer !== null && this.phase !== "closed";
   }
 
   private startOverlay(): void {
@@ -860,21 +932,27 @@ export class Page {
     void this.syncOverlay();
   }
 
-  private async stopOverlay(remove: boolean): Promise<void> {
-    if (!this.overlayTimer) return;
+  private haltOverlay(): boolean {
+    if (!this.overlayTimer) return false;
     clearInterval(this.overlayTimer);
     this.overlayTimer = null;
     this.overlayOff?.();
     this.overlayOff = null;
-    if (remove && !this.detached) await this.evalInWorld("__apart.ui.remove()", true).catch(() => undefined);
+    return true;
+  }
+
+  private async stopOverlay(remove: boolean): Promise<void> {
+    if (!this.haltOverlay()) return;
+    if (remove && this.phase !== "closed") await this.evalInWorld("__apart.ui.remove()", true).catch(() => undefined);
   }
 
   private async syncOverlay(): Promise<void> {
-    if (!this.overlayTimer || this.detached || this.overlaySyncing) return;
+    if (!this.overlayLive() || this.overlaySyncing) return;
     this.overlaySyncing = true;
     try {
       const state = JSON.stringify({ paused: this.control.paused, offline: this.offline, cursor: this.cursorAt });
-      const request = await this.evalInWorld(`__apart.ui.tick(${state})`, true);
+      const request = await withTimeout(this.evalInWorld(`__apart.ui.tick(${state})`, true, undefined, () => this.overlayLive()), OVERLAY_EVAL_TIMEOUT_MS);
+      if (!this.overlayLive()) return;
       if (request === "pause" && this.control.pause(this)) this.log("[paused: you took over the tab. apart waits until you press Resume]");
       else if (request === "resume" && this.control.resume()) this.log("[resumed: apart has control again]");
     } catch {
@@ -888,14 +966,17 @@ export class Page {
       let x = Number(params.x);
       let y = Number(params.y);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      const frameId = sessionId ? this.childSessions.get(sessionId) : undefined;
-      if (sessionId && frameId) {
-        const offset = await this.frameOffset({ frameId, sessionId });
-        x += offset.x;
-        y += offset.y;
-      }
-      this.cursorAt = { x, y };
-      await this.evalInWorld(`__apart.ui.point(${x}, ${y}, ${press})`, true);
+      await withTimeout((async () => {
+        const frameId = sessionId ? this.childSessions.get(sessionId) : undefined;
+        if (sessionId && frameId) {
+          const offset = await this.frameOffset({ frameId, sessionId });
+          x += offset.x;
+          y += offset.y;
+        }
+        if (!this.overlayLive()) return;
+        this.cursorAt = { x, y };
+        await this.evalInWorld(`__apart.ui.point(${x}, ${y}, ${press})`, true, undefined, () => this.overlayLive());
+      })(), OVERLAY_EVAL_TIMEOUT_MS);
     } catch {}
   }
 
@@ -910,17 +991,18 @@ export class Page {
     return resolved;
   }
 
-  async evalInWorld(expression: string, returnByValue: boolean, ctx?: FrameContext): Promise<unknown> {
+  async evalInWorld(expression: string, returnByValue: boolean, ctx?: FrameContext, live?: () => boolean): Promise<unknown> {
     for (let attempt = 0; attempt < 2; attempt++) {
       const frame = ctx ?? (await this.ensureMainContext());
       const contextId = await this.ensureWorld(frame);
+      if (live && !live()) return undefined;
       try {
         const result = await this.send<EvalResult>("Runtime.evaluate", { expression, contextId, returnByValue, awaitPromise: true }, frame.sessionId);
         if (result.exceptionDetails) throw new Error(formatException(result.exceptionDetails));
         return returnByValue ? result.result.value : result.result;
       } catch (error) {
         if (attempt === 0 && isContextError(error)) {
-          this.worlds.delete(frame.frameId);
+          this.forgetWorld(frame.frameId);
           continue;
         }
         throw error;
@@ -1058,38 +1140,58 @@ export class Page {
   private async enableDownloads(): Promise<void> {
     const staging = path.join(os.tmpdir(), `apart-downloads-${process.getuid?.() ?? "user"}`, path.basename(this.runDir));
     const result = await this.bridge.request<{ mode: "direct" | "relay"; downloadPath?: string }>("downloads.enable", { tabId: this.tabId, downloadPath: staging }).catch(() => null);
-    this.downloadMode = result?.mode ?? null;
-    if (this.downloadMode === "direct") {
+    if (result?.mode === "direct") {
       await fs.mkdir(staging, { recursive: true, mode: 0o700 });
-      this.downloadStaging = staging;
-    }
+      this.downloadSink = { kind: "direct", staging };
+    } else if (result?.mode === "relay") this.downloadSink = { kind: "relay" };
+    else this.downloadSink = { kind: "none" };
   }
 
   private onDownloadStart(params: Record<string, any>): void {
     const guid = String(params.guid ?? "");
-    if (!guid || this.downloads.has(guid)) return;
+    if (!guid || this.downloads.has(guid) || this.seenDownloads.has(guid)) return;
     if (params.frameId && this.mainFrameId && params.frameId !== this.mainFrameId && !this.frameMap.has(params.frameId)) return;
+    this.seenDownloads.add(guid);
     const url = String(params.url ?? "");
     const suggestedFilename = safeFileName(String(params.suggestedFilename ?? "download"));
+    const sink = this.downloadSink;
+    const stagedFile = sink.kind === "direct" ? path.join(sink.staging, path.basename(guid)) : null;
+    let timer: NodeJS.Timeout | null = null;
+    let finished = false;
     let settle: (source: string | Error) => void = () => undefined;
     const source = new Promise<string>((resolve, reject) => {
-      settle = (value) => (value instanceof Error ? reject(value) : resolve(value));
+      settle = (value) => {
+        if (finished) return;
+        finished = true;
+        if (timer) clearTimeout(timer);
+        if (value instanceof Error) {
+          if (stagedFile) void fs.rm(stagedFile, { force: true }).catch(() => undefined);
+          reject(value);
+        } else resolve(value);
+      };
     });
     this.downloads.set(guid, { settle });
-    if (this.downloadMode === "relay") {
+    if (sink.kind === "relay") {
       this.bridge.request<CompletedDownload>("downloads.expect", { url, timeoutMs: DOWNLOAD_TIMEOUT_MS }, DOWNLOAD_TIMEOUT_MS + 5000)
         .then((done) => settle(done.path), (error) => settle(error instanceof Error ? error : new Error(String(error))));
-    } else if (this.downloadMode === null) {
+    } else if (sink.kind === "direct") {
+      timer = setTimeout(() => settle(new Error("The download did not finish in time")), DOWNLOAD_TIMEOUT_MS);
+    } else {
       settle(new Error("Downloads are not available here. Reload the apart extension in chrome://extensions, then run apart daemon restart."));
     }
     const saved = source.then((from) => {
       const placed = this.downloadSaves.then(async () => {
-        const dir = path.join(this.runDir, "downloads");
-        await fs.mkdir(dir, { recursive: true });
-        const destination = await uniquePath(dir, suggestedFilename);
-        if (this.downloadMode === "direct") await moveFile(from, destination);
-        else await fs.copyFile(from, destination);
-        return destination;
+        try {
+          const dir = path.join(this.runDir, "downloads");
+          await fs.mkdir(dir, { recursive: true });
+          const destination = await uniquePath(dir, suggestedFilename);
+          if (sink.kind === "direct") await moveFile(from, destination);
+          else await fs.copyFile(from, destination);
+          return destination;
+        } catch (error) {
+          if (sink.kind === "direct") await fs.rm(from, { force: true }).catch(() => undefined);
+          throw error;
+        }
       });
       this.downloadSaves = placed.catch(() => undefined);
       return placed;
@@ -1099,13 +1201,14 @@ export class Page {
 
   private onDownloadProgress(params: Record<string, any>): void {
     const download = this.downloads.get(String(params.guid ?? ""));
-    if (!download || this.downloadMode !== "direct") return;
-    if (params.state === "completed") download.settle(typeof params.filePath === "string" && params.filePath ? params.filePath : path.join(this.downloadStaging ?? "", String(params.guid)));
+    const sink = this.downloadSink;
+    if (!download || sink.kind !== "direct") return;
+    if (params.state === "completed") download.settle(typeof params.filePath === "string" && params.filePath ? params.filePath : path.join(sink.staging, String(params.guid)));
     else if (params.state === "canceled") download.settle(new Error("The download was canceled"));
   }
 
   private failDownloads(error: Error): void {
-    for (const download of this.downloads.values()) download.settle(error);
+    for (const download of Array.from(this.downloads.values())) download.settle(error);
     this.downloads.clear();
   }
 
@@ -1121,6 +1224,7 @@ export class Page {
   }
 
   private async refreshFrames(): Promise<void> {
+    const seq = ++this.frameRefreshSeq;
     const next = new Map<string, FrameInfo>();
     const walk = (node: FrameNode, sessionId: string | undefined, parentOverride?: string) => {
       const { frame } = node;
@@ -1128,7 +1232,7 @@ export class Page {
       for (const child of node.childFrames ?? []) walk(child, sessionId);
     };
     const { frameTree } = await this.send<{ frameTree: FrameNode }>("Page.getFrameTree");
-    this.mainFrameId = frameTree.frame.id;
+    if (seq > this.frameAppliedSeq) this.mainFrameId = frameTree.frame.id;
     walk(frameTree, undefined);
     for (const [sessionId, rootId] of this.childSessions) {
       const tree = await this.send<{ frameTree: FrameNode }>("Page.getFrameTree", {}, sessionId).catch(() => null);
@@ -1140,7 +1244,10 @@ export class Page {
       if (!root || root.parentId) continue;
       root.parentId = await this.findParentFrame(rootId, sessionId, next);
     }
-    this.frameMap = next;
+    if (seq > this.frameAppliedSeq) {
+      this.frameAppliedSeq = seq;
+      this.frameMap = next;
+    }
   }
 
   private async findParentFrame(frameId: string, sessionId: string, frames: Map<string, FrameInfo>): Promise<string | null> {
@@ -1193,65 +1300,89 @@ export class Page {
   }
 
   private async markOwner(parent: FrameContext, childFrameId: string, key: string): Promise<boolean> {
-    try {
-      const { backendNodeId } = await this.send<{ backendNodeId: number }>("DOM.getFrameOwner", { frameId: childFrameId }, parent.sessionId);
-      const executionContextId = await this.ensureWorld(parent);
-      const { object } = await this.send<{ object: RemoteObject }>("DOM.resolveNode", { backendNodeId, executionContextId }, parent.sessionId);
-      if (!object.objectId) return false;
-      await this.callOn(object.objectId, "function(key){ __apart.markFrame(this, key); }", [key], true, parent.sessionId);
-      await this.release(object.objectId, parent.sessionId);
-      return true;
-    } catch {
-      return false;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const { backendNodeId } = await this.send<{ backendNodeId: number }>("DOM.getFrameOwner", { frameId: childFrameId }, parent.sessionId);
+        const executionContextId = await this.ensureWorld(parent);
+        const { object } = await this.send<{ object: RemoteObject }>("DOM.resolveNode", { backendNodeId, executionContextId }, parent.sessionId);
+        if (!object.objectId) return false;
+        await this.callOn(object.objectId, "function(key){ __apart.markFrame(this, key); }", [key], true, parent.sessionId);
+        await this.release(object.objectId, parent.sessionId);
+        return true;
+      } catch (error) {
+        if (attempt === 0 && isContextError(error)) {
+          this.forgetWorld(parent.frameId);
+          continue;
+        }
+        return false;
+      }
     }
+    return false;
   }
 
-  private async ensureWorld(ctx: FrameContext): Promise<number> {
+  private forgetWorld(frameId: string): void {
+    this.worlds.delete(frameId);
+    this.worldEpochs.bump(frameId);
+    this.pendingWorlds.forget(frameId);
+  }
+
+  private forgetAllWorlds(): void {
+    this.worlds.clear();
+    this.worldEpochs.bumpAll();
+    for (const frameId of this.frameMap.keys()) this.pendingWorlds.forget(frameId);
+    if (this.mainFrameId) this.pendingWorlds.forget(this.mainFrameId);
+  }
+
+  private ensureWorld(ctx: FrameContext): Promise<number> {
     const existing = this.worlds.get(ctx.frameId);
-    if (existing !== undefined) return existing;
-    const pending = this.pendingWorlds.get(ctx.frameId);
-    if (pending) return pending;
-    const created = this.createWorld(ctx).finally(() => {
-      if (this.pendingWorlds.get(ctx.frameId) === created) this.pendingWorlds.delete(ctx.frameId);
-    });
-    this.pendingWorlds.set(ctx.frameId, created);
-    return created;
+    if (existing !== undefined) return Promise.resolve(existing);
+    return this.pendingWorlds.run(ctx.frameId, () => this.createWorld(ctx));
   }
 
   private async createWorld(ctx: FrameContext): Promise<number> {
-    const { executionContextId } = await this.send<{ executionContextId: number }>("Page.createIsolatedWorld", {
-      frameId: ctx.frameId,
-      worldName: "__apart",
-      grantUniveralAccess: false,
-    }, ctx.sessionId);
-    const probe = await this.send<EvalResult>("Runtime.evaluate", { expression: "typeof __apart", contextId: executionContextId, returnByValue: true }, ctx.sessionId);
-    if (probe.result.value !== "object") {
-      await this.send("Runtime.evaluate", { expression: injectedSource(), contextId: executionContextId }, ctx.sessionId);
+    for (let attempt = 0; ; attempt++) {
+      const epoch = this.worldEpochs.current(ctx.frameId);
+      try {
+        const { executionContextId } = await this.send<{ executionContextId: number }>("Page.createIsolatedWorld", {
+          frameId: ctx.frameId,
+          worldName: "__apart",
+          grantUniveralAccess: false,
+        }, ctx.sessionId);
+        const probe = await this.send<EvalResult>("Runtime.evaluate", { expression: "typeof __apart", contextId: executionContextId, returnByValue: true }, ctx.sessionId);
+        if (probe.result.value !== "object") {
+          await this.send("Runtime.evaluate", { expression: injectedSource(), contextId: executionContextId }, ctx.sessionId);
+        }
+        if (epoch === this.worldEpochs.current(ctx.frameId)) {
+          this.worlds.set(ctx.frameId, executionContextId);
+          return executionContextId;
+        }
+        if (attempt > 0) return executionContextId;
+      } catch (error) {
+        if (attempt > 0 || !isStaleError(error)) throw error;
+      }
     }
-    this.worlds.set(ctx.frameId, executionContextId);
-    return executionContextId;
   }
 
   private async navigateHistory(delta: number, options: { timeout?: number; waitUntil?: LoadState }): Promise<NetworkResponse | null> {
     const history = await this.send<{ currentIndex: number; entries: { id: number }[] }>("Page.getNavigationHistory");
     const entry = history.entries[history.currentIndex + delta];
     if (!entry) return null;
-    return this.navigateAndWait("history navigation", options, () => this.send("Page.navigateToHistoryEntry", { entryId: entry.id }));
+    return this.navigateAndWait("history navigation", options, "any", () => this.send("Page.navigateToHistoryEntry", { entryId: entry.id }));
   }
 
-  private async navigateAndWait(what: string, options: { timeout?: number; waitUntil?: LoadState }, start: () => Promise<unknown>): Promise<NetworkResponse | null> {
+  private async navigateAndWait(what: string, options: { timeout?: number; waitUntil?: LoadState }, scope: LoadScope, start: () => Promise<unknown>): Promise<NetworkResponse | null> {
     const waitUntil = oneOf(options.waitUntil ?? "load", LOAD_STATES, "waitUntil");
     const timeout = options.timeout ?? DEFAULT_TIMEOUT_MS;
     const deadline = this.control.now() + timeout;
     const tracking = await this.trackNetwork();
     const mark = this.watch.requestMark();
     const before = this.mainLoaderId;
-    const load = this.waitForLoad(timeout, what, waitUntil === "domcontentloaded" ? "domcontentloaded" : "load");
+    const load = this.waitForLoad(timeout, what, waitUntil === "domcontentloaded" ? "domcontentloaded" : "load", scope);
     await start().catch((error) => {
       load.cancel();
       throw error;
     });
-    this.worlds.clear();
+    this.forgetAllWorlds();
     await load.promise;
     if (waitUntil === "networkidle") await this.waitForNetworkIdle(mark, deadline, `the network to go idle after ${what}`);
     const loaderId = this.mainLoaderId;
@@ -1259,9 +1390,11 @@ export class Page {
   }
 
   private async trackNetwork(): Promise<boolean> {
-    if (this.watch.networkOn) return true;
+    if (this.watch.networkOn && this.watchQueue.pending === 0) return true;
     try {
-      await this.watch.startNetwork(this.watchSessions());
+      await this.watchQueue.run(async () => {
+        if (!this.watch.networkOn) await this.watch.startNetwork(this.watchSessions());
+      });
       return true;
     } catch (error) {
       this.log(`[could not watch the network, so navigation returns no response: ${error instanceof Error ? error.message : String(error)}]`);
@@ -1284,7 +1417,7 @@ export class Page {
   private async waitForNetworkIdle(mark: number, deadline: number, what: string): Promise<void> {
     let quietSince = this.control.now();
     for (;;) {
-      if (this.detached) throw new Error(`Tab ${this.targetId} closed while waiting for ${what}`);
+      if (this.phase === "closed") throw new Error(`Tab ${this.targetId} closed while waiting for ${what}`);
       const now = this.control.now();
       if (this.watch.busySince(mark) > 0) quietSince = now;
       else if (now - quietSince >= NETWORK_IDLE_MS) return;
@@ -1293,42 +1426,64 @@ export class Page {
     }
   }
 
-  private waitForLoad(timeout: number, what: string, state: "load" | "domcontentloaded" = "load"): { promise: Promise<void>; cancel: () => void } {
-    let settle: () => void = () => undefined;
-    let cancelTimer: () => void = () => undefined;
+  private waitForLoad(timeout: number, what: string, state: "load" | "domcontentloaded", scope: LoadScope): { promise: Promise<void>; cancel: () => void; expect: (scope: LoadScope, committed: boolean) => void } {
+    const waiter: LoadWaiter = { state, scope, committed: false, sameDocument: false, loaded: false, domLoaded: false, settle: () => undefined, fail: () => undefined };
     const promise = new Promise<void>((resolve, reject) => {
-      settle = () => {
+      if (this.phase === "closed") {
+        reject(this.closedError("before the page loaded"));
+        return;
+      }
+      let cancelTimer: () => void = () => undefined;
+      const finish = (action: () => void) => {
         cancelTimer();
-        this.loadWaiters.delete(settle);
-        this.domWaiters.delete(settle);
-        resolve();
+        this.loadWaiters.delete(waiter);
+        action();
       };
-      cancelTimer = this.control.timer(timeout, () => {
-        this.loadWaiters.delete(settle);
-        this.domWaiters.delete(settle);
-        reject(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${what}`));
-      });
-      this.loadWaiters.set(settle, (error) => {
-        cancelTimer();
-        this.loadWaiters.delete(settle);
-        this.domWaiters.delete(settle);
-        reject(error);
-      });
-      if (state === "domcontentloaded") this.domWaiters.add(settle);
+      waiter.settle = () => finish(resolve);
+      waiter.fail = (error) => finish(() => reject(error));
+      this.loadWaiters.add(waiter);
+      cancelTimer = this.control.timer(timeout, () => waiter.fail(new TimeoutError(`Timeout ${timeout}ms exceeded waiting for ${what}`)));
     });
     promise.catch(() => undefined);
-    return { promise, cancel: settle };
+    const expect = (next: LoadScope, committed: boolean) => {
+      waiter.scope = next;
+      if (committed) waiter.committed = true;
+      this.settleIfReady(waiter);
+    };
+    return { promise, cancel: () => waiter.settle(), expect };
   }
 
-  private failLoadWaiters(): void {
-    for (const waiter of Array.from(this.loadWaiters.keys())) waiter();
-    this.loadWaiters.clear();
+  private settleIfReady(waiter: LoadWaiter): void {
+    const reached = waiter.state === "load" ? waiter.loaded : waiter.domLoaded || waiter.loaded;
+    const ready = waiter.scope === "pending" ? false
+      : waiter.scope === "same-document" ? waiter.sameDocument
+      : waiter.scope === "any" ? waiter.sameDocument || reached
+      : reached;
+    if (ready) waiter.settle();
   }
 
-  private abandonLoadWaiters(reason: string): void {
-    for (const reject of Array.from(this.loadWaiters.values())) reject(new Error(reason));
-    this.loadWaiters.clear();
-    this.domWaiters.clear();
+  private onMainCommitted(): void {
+    for (const waiter of this.loadWaiters.snapshot()) {
+      waiter.committed = true;
+      waiter.loaded = false;
+      waiter.domLoaded = false;
+    }
+  }
+
+  private onSameDocumentNavigation(): void {
+    for (const waiter of this.loadWaiters.snapshot()) {
+      waiter.sameDocument = true;
+      this.settleIfReady(waiter);
+    }
+  }
+
+  private onDocumentLoad(event: "dom" | "load"): void {
+    for (const waiter of this.loadWaiters.snapshot()) {
+      if (!waiter.committed && waiter.scope !== "current") continue;
+      waiter.domLoaded = true;
+      if (event === "load") waiter.loaded = true;
+      this.settleIfReady(waiter);
+    }
   }
 
   private onChildAttached(params: Record<string, any>): void {
@@ -1337,17 +1492,17 @@ export class Page {
     const type = params.targetInfo?.type;
     if (type === "worker") {
       this.workerSessions.add(sessionId);
-      if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
+      if (this.offline) void this.watchQueue.run(() => this.applyOffline(sessionId)).catch(() => undefined);
       this.watch.attachSession(sessionId);
       return;
     }
     if (type !== "iframe") return;
     this.childSessions.set(sessionId, String(params.targetInfo.targetId));
     this.frameMap.delete(String(params.targetInfo.targetId));
-    this.worlds.delete(String(params.targetInfo.targetId));
+    this.forgetWorld(String(params.targetInfo.targetId));
     void this.send("Page.enable", {}, sessionId).catch(() => undefined);
     void this.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }, sessionId).catch(() => undefined);
-    if (this.offline) void this.applyOffline(sessionId).catch(() => undefined);
+    if (this.offline) void this.watchQueue.run(() => this.applyOffline(sessionId)).catch(() => undefined);
     this.watch.attachSession(sessionId);
   }
 
@@ -1357,7 +1512,7 @@ export class Page {
     this.watch.detachSession(sessionId);
     for (const frame of Array.from(this.frameMap.values())) {
       if (frame.sessionId !== sessionId) continue;
-      this.worlds.delete(frame.id);
+      this.forgetWorld(frame.id);
       this.frameMap.delete(frame.id);
     }
   }
@@ -1375,7 +1530,7 @@ export class Page {
           break;
         case "Page.frameNavigated":
         case "Page.frameDetached":
-          this.worlds.delete(String(params.frame?.id ?? params.frameId));
+          this.forgetWorld(String(params.frame?.id ?? params.frameId));
           break;
         case "Page.javascriptDialogOpening":
           this.onDialog(params, event.sessionId);
@@ -1398,15 +1553,16 @@ export class Page {
           this.currentUrl = params.frame.url;
           this.mainFrameId = params.frame.id;
           this.mainLoaderId = typeof params.frame.loaderId === "string" ? params.frame.loaderId : null;
-          this.worlds.clear();
+          this.forgetAllWorlds();
+          this.onMainCommitted();
           this.watch.navigated();
           this.onVisit(params.frame.url);
         } else {
-          this.worlds.delete(params.frame.id);
+          this.forgetWorld(params.frame.id);
         }
         break;
       case "Page.frameDetached":
-        this.worlds.delete(String(params.frameId));
+        this.forgetWorld(String(params.frameId));
         break;
       case "Page.downloadWillBegin":
       case "Browser.downloadWillBegin":
@@ -1418,26 +1574,21 @@ export class Page {
       case "Page.navigatedWithinDocument":
         this.currentUrl = params.url ?? this.currentUrl;
         this.onVisit(this.currentUrl);
-        this.failLoadWaiters();
+        this.onSameDocumentNavigation();
         break;
       case "Page.loadEventFired":
-        this.failLoadWaiters();
+        this.onDocumentLoad("load");
         void this.syncOverlay();
         break;
       case "Page.domContentEventFired":
-        for (const settle of Array.from(this.domWaiters)) settle();
+        this.onDocumentLoad("dom");
         void this.syncOverlay();
         break;
       case "Page.javascriptDialogOpening":
         this.onDialog(params);
         break;
       case "__detached":
-        this.detached = true;
-        void this.stopOverlay(false);
-        if (this.control.pausedBy(this) && this.control.resume()) this.log("[resumed: the paused tab closed]");
-        this.unsubscribe();
-        this.abandonLoadWaiters(`Tab ${this.targetId} closed before the page loaded`);
-        this.failDownloads(new Error("The tab closed before the download finished"));
+        this.teardown("detached");
         break;
     }
   }
