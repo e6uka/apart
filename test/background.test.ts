@@ -60,7 +60,17 @@ function storageArea(data: Record<string, any>) {
   };
 }
 
+const workerTimers = new Set<ReturnType<typeof setTimeout>>();
+const realSetTimeout = globalThis.setTimeout;
+globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+  const timer = realSetTimeout(...args);
+  workerTimers.add(timer);
+  return timer;
+}) as typeof setTimeout;
+
 async function load(session: Record<string, any> = {}): Promise<Harness> {
+  for (const timer of workerTimers) clearTimeout(timer);
+  workerTimers.clear();
   vi.resetModules();
   FakeSocket.instances = [];
   const local: Record<string, any> = {};
