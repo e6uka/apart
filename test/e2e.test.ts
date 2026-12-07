@@ -12,7 +12,7 @@ import { EXTENSION_ID, EXTENSION_ORIGIN } from "../src/shared/protocol";
 const TEST_PORT = Number(process.env.APART_E2E_PORT ?? 27199);
 const DEBUG_PORT = Number(process.env.APART_E2E_DEBUG_PORT ?? 9339);
 
-async function pointExtensionAtTestPort(): Promise<void> {
+async function connectBrowser() {
   let version: { webSocketDebuggerUrl: string } | null = null;
   for (let i = 0; i < 50 && !version; i++) {
     version = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`).then((r) => r.json(), () => null);
@@ -33,6 +33,11 @@ async function pointExtensionAtTestPort(): Promise<void> {
     ws.on("message", onMessage);
     ws.send(JSON.stringify({ id: msgId, method, params, sessionId }));
   });
+  return { send, close: () => ws.close() };
+}
+
+async function pointExtensionAtTestPort(): Promise<void> {
+  const { send, close } = await connectBrowser();
   const { targetId } = await send("Target.createTarget", { url: `chrome-extension://${EXTENSION_ID}/options.html` });
   const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
   for (let i = 0; i < 20; i++) {
@@ -41,11 +46,12 @@ async function pointExtensionAtTestPort(): Promise<void> {
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
   await send("Target.closeTarget", { targetId });
-  ws.close();
+  close();
 }
 
 const enabled = process.env.APART_E2E === "1";
 const extensionDir = path.resolve("dist/extension");
+const frameExtensionDir = path.resolve("test/fixtures/frame-extension");
 
 function findChrome(): string | null {
   if (process.env.CHROME_PATH && existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
@@ -97,8 +103,8 @@ describe.skipIf(!enabled)("end to end against Chrome", () => {
       "--no-first-run",
       "--no-default-browser-check",
       `--user-data-dir=${profile}`,
-      `--load-extension=${extensionDir}`,
-      `--disable-extensions-except=${extensionDir}`,
+      `--load-extension=${extensionDir},${frameExtensionDir}`,
+      `--disable-extensions-except=${extensionDir},${frameExtensionDir}`,
       "--window-size=1200,800",
       `--remote-debugging-port=${DEBUG_PORT}`,
       "about:blank",
@@ -167,6 +173,65 @@ describe.skipIf(!enabled)("end to end against Chrome", () => {
     expect(text).toContain("RESTORED=true");
     expect(text).toContain("DONE");
     expect((await bridge.listTabs()).some((tab) => tab.url.startsWith(pageUrl))).toBe(false);
+  }, 60000);
+
+  it("waits out another extension's frame and carries on once it closes", async () => {
+    const out: string[] = [];
+    const result = await runScript({
+      bridge,
+      runDir: mkdtempSync(path.join(os.tmpdir(), "apart-e2e-frame-ext-")),
+      timeoutMs: 30000,
+      emit: (text) => out.push(text),
+      code: `
+        const pg = await openTab(${JSON.stringify(`${pageUrl}login`)});
+        await pg.fill("#email", "qa@example.com");
+        console.log("VALUE=" + await pg.locator("#email").inputValue());
+        console.log("SNAP=" + (await snapshot(pg)).tree.includes("Hello apart"));
+        console.log("TITLE=" + await pg.title());
+        await closeTab(pg);
+      `,
+    });
+    expect(result.error).toBeUndefined();
+    expect(out).toContain("VALUE=qa@example.com");
+    expect(out).toContain("SNAP=true");
+    expect(out).toContain("TITLE=apart e2e");
+  }, 60000);
+
+  it("says another extension's frame is in the way when it stays open", async () => {
+    const result = await runScript({
+      bridge,
+      runDir: mkdtempSync(path.join(os.tmpdir(), "apart-e2e-frame-stay-")),
+      timeoutMs: 40000,
+      emit: () => undefined,
+      code: `const pg = await openTab(${JSON.stringify(`${pageUrl}login-stay`)}); await pg.title();`,
+    });
+    expect(result.error).toMatch(/another extension has its own frame in this page/);
+    expect(bridge.connected).toBe(true);
+    expect((await bridge.listTabs()).some((tab) => tab.url.includes("login-stay"))).toBe(false);
+  }, 60000);
+
+  it("ends a run at once when the tab is closed from outside", async () => {
+    const browser = await connectBrowser();
+    const running = runScript({
+      bridge,
+      runDir: mkdtempSync(path.join(os.tmpdir(), "apart-e2e-closed-")),
+      timeoutMs: 40000,
+      emit: () => undefined,
+      code: `const pg = await openTab(${JSON.stringify(`${pageUrl}?closeme`)}); await pg.waitForEvent("dialog", { timeout: 30000 });`,
+    });
+    let targetId: string | undefined;
+    for (let i = 0; i < 50 && !targetId; i++) {
+      const { targetInfos } = await browser.send("Target.getTargets");
+      targetId = targetInfos.find((info: { url: string }) => info.url.includes("?closeme"))?.targetId;
+      if (!targetId) await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const closedAt = Date.now();
+    await browser.send("Target.closeTarget", { targetId });
+    const result = await running;
+    browser.close();
+    expect(result.error).toMatch(/closed/);
+    expect(Date.now() - closedAt).toBeLessThan(3000);
   }, 60000);
 
   it("refuses about: pages the browser keeps from extensions, and stays connected", async () => {

@@ -533,7 +533,7 @@ export class Watcher {
     return request ? request.response() : null;
   }
 
-  attachSession(sessionId: string): void {
+  attachSession(sessionId: string | undefined): void {
     if (this.networkOn) void this.send("Network.enable", NETWORK_ENABLE_PARAMS, sessionId).catch(() => undefined);
     if (this.consoleOn) this.trackReplay(this.enableConsole(sessionId));
   }
