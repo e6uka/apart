@@ -38,6 +38,7 @@ interface Harness {
   tabsRemoved: number[];
   attach: ReturnType<typeof vi.fn>;
   detach: ReturnType<typeof vi.fn>;
+  sendCommand: ReturnType<typeof vi.fn>;
   onChanged: ((delta: any) => void)[];
   onMessage: ((message: any, sender: unknown, respond: (value: unknown) => void) => boolean | void)[];
   existing: Map<number, any>;
@@ -74,7 +75,7 @@ async function load(session: Record<string, any> = {}): Promise<Harness> {
   vi.resetModules();
   FakeSocket.instances = [];
   const local: Record<string, any> = {};
-  const harness: Harness = { local, session, tabsRemoved: [], attach: vi.fn(async () => undefined), detach: vi.fn(async () => undefined), onChanged: [], onMessage: [], existing: new Map(), downloadChanged: [], finished: new Map() };
+  const harness: Harness = { local, session, tabsRemoved: [], attach: vi.fn(async () => undefined), detach: vi.fn(async () => undefined), sendCommand: vi.fn(async () => ({})), onChanged: [], onMessage: [], existing: new Map(), downloadChanged: [], finished: new Map() };
   const noEvent = { addListener: () => undefined };
   (globalThis as any).WebSocket = FakeSocket;
   (globalThis as any).fetch = async () => ({});
@@ -83,7 +84,7 @@ async function load(session: Record<string, any> = {}): Promise<Harness> {
     storage: { local: { ...storageArea(local) }, session: storageArea(session), onChanged: { addListener: (fn: any) => harness.onChanged.push(fn) } },
     runtime: { getManifest: () => ({ version: "0.0.0" }), onInstalled: noEvent, onStartup: noEvent, onMessage: { addListener: (fn: any) => harness.onMessage.push(fn) }, openOptionsPage: () => undefined },
     alarms: { get: async () => ({}), create: async () => undefined, onAlarm: noEvent },
-    debugger: { attach: harness.attach, detach: harness.detach, sendCommand: async () => ({}), onEvent: noEvent, onDetach: noEvent },
+    debugger: { attach: harness.attach, detach: harness.detach, sendCommand: harness.sendCommand, onEvent: noEvent, onDetach: noEvent },
     downloads: { onChanged: { addListener: (fn: any) => harness.downloadChanged.push(fn) }, search: async ({ id }: { id: number }) => [harness.finished.get(id)] },
     tabs: {
       onRemoved: noEvent,
@@ -169,6 +170,25 @@ describe("extension worker", () => {
     await Promise.all([call(ws, 1, "debugger.attach", { tabId: 5 }), call(ws, 2, "debugger.attach", { tabId: 5 })]);
     expect(harness.attach).toHaveBeenCalledTimes(1);
     expect(ws.sent.filter((message) => message.ok === true).length).toBe(2);
+  });
+
+  it("counts the tab as attached when Chrome still holds this extension's own debugger on it", async () => {
+    const harness = await load();
+    harness.attach.mockRejectedValueOnce(new Error("Another debugger is already attached to the tab with id: 5."));
+    const ws = await connected(harness);
+    expect((await call(ws, 1, "debugger.attach", { tabId: 5 })).ok).toBe(true);
+    expect((await call(ws, 2, "debugger.attach", { tabId: 5 })).ok).toBe(true);
+    expect(harness.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a debugger on the tab that is not this extension's", async () => {
+    const harness = await load();
+    harness.attach.mockRejectedValue(new Error("Another debugger is already attached to the tab with id: 5."));
+    harness.sendCommand.mockRejectedValue(new Error("Debugger is not attached to the tab with id: 5."));
+    const ws = await connected(harness);
+    const reply = await call(ws, 1, "debugger.attach", { tabId: 5 });
+    expect(reply.ok).toBe(false);
+    expect(reply.error).toMatch(/Another debugger is already attached/);
   });
 
   it("detaches an attach that finishes after the connection closed", async () => {

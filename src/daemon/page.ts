@@ -43,7 +43,7 @@ type PageEvent = "dialog" | "download" | WatchEvent;
 type Listener = (value: any) => unknown;
 type DownloadSink = { kind: "none" } | { kind: "relay" } | { kind: "direct"; staging: string };
 type Phase = "live" | "closing" | "closed";
-type EndReason = "closed" | "released" | "detached";
+type EndReason = "closed" | "released" | "detached" | "blocked";
 type LoadScope = "pending" | "current" | "document" | "same-document" | "any";
 interface LoadWaiter {
   state: "load" | "domcontentloaded";
@@ -119,6 +119,9 @@ const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 const OVERLAY_TICK_MS = 400;
 const OVERLAY_EVAL_TIMEOUT_MS = 5000;
 const RECENT_DOWNLOADS = 256;
+const RECOVER_MS = 15000;
+const BLOCKED_BY_EXTENSION = /Cannot access a chrome-extension:\/\/ URL of different extension/;
+const EXTENSION_FRAME_HELP = "another extension has its own frame in this page (a password manager's menu or Chrome's PDF viewer, for example), and Chrome won't let apart control a tab while that frame is open. Close that menu or turn the extension off for this site, set Chrome to download PDFs instead of opening them, or run with --headless";
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const FRAME_MARKER = /^(\s*)- @@frame:(f\d+)@@$/;
 const REF_IN_FRAME = /^(?:\[ref=)?(f\d+)e\d+\]?$/;
@@ -335,6 +338,13 @@ export class Page {
   private heldInputs = new Set<string>();
   private phase: Phase = "live";
   private endReason: EndReason = "closed";
+  private blockedReason = "";
+  private blockedTabTaken = false;
+  private troubleSince: number | null = null;
+  private recovering: Promise<void> | null = null;
+  private needsSetup = false;
+  private initScripts: string[] = [];
+  private viewport: { width: number; height: number } | null = null;
   private childSessions = new Map<string, string>();
   private workerSessions = new Set<string>();
   private offline = false;
@@ -382,12 +392,90 @@ export class Page {
     const page = new Page(bridge, tabId, ownership, runDir, initialUrl, onVisit, log, control, overlay);
     onVisit?.(initialUrl);
     await bridge.request("debugger.attach", { tabId });
-    await page.send("Page.enable");
-    await page.send("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
-    await page.send("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => undefined);
+    await page.setUpSession();
     await page.enableDownloads();
     page.startOverlay();
     return page;
+  }
+
+  private async setUpSession(): Promise<void> {
+    await this.sendNow("Page.enable");
+    await this.sendNow("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => undefined);
+    await this.sendNow("Target.setAutoAttach", { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }).catch(() => undefined);
+  }
+
+  private async restoreSession(): Promise<void> {
+    for (const sessionId of [...this.childSessions.keys(), ...this.workerSessions]) this.onChildDetached(sessionId);
+    this.forgetAllWorlds();
+    this.frameMap.clear();
+    await this.setUpSession();
+    for (const source of this.initScripts) await this.sendNow("Page.addScriptToEvaluateOnNewDocument", { source }).catch(() => undefined);
+    if (this.viewport) await this.sendNow("Emulation.setDeviceMetricsOverride", { ...this.viewport, deviceScaleFactor: 1, mobile: false }).catch(() => undefined);
+    this.watch.attachSession(undefined);
+    if (this.offline) void this.watchQueue.run(() => this.applyOffline(undefined)).catch(() => undefined);
+  }
+
+  private recover(reattach: boolean): Promise<void> {
+    if (reattach) this.needsSetup = true;
+    this.recovering ??= this.runRecovery().finally(() => {
+      this.recovering = null;
+    });
+    return this.recovering;
+  }
+
+  private async runRecovery(): Promise<void> {
+    this.troubleSince ??= Date.now();
+    const deadline = this.troubleSince + RECOVER_MS;
+    for (let wait = 100; ; wait = Math.min(wait * 2, 1000)) {
+      if (this.phase === "closed") return;
+      try {
+        await this.bridge.request("debugger.attach", { tabId: this.tabId });
+        await this.bridge.request("debugger.send", { tabId: this.tabId, method: "Runtime.evaluate", params: { expression: "0" } });
+        await this.resume();
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (/No tab with given id/i.test(message)) {
+          this.teardown("closed");
+          return;
+        }
+        if (Date.now() + wait > deadline) {
+          this.blockedReason = BLOCKED_BY_EXTENSION.test(message) ? EXTENSION_FRAME_HELP : `Chrome stopped apart from controlling it: ${message}`;
+          this.teardown("blocked");
+          return;
+        }
+      }
+      await sleep(wait);
+    }
+  }
+
+  private async resume(): Promise<void> {
+    if (this.isClosed()) return;
+    if (this.needsSetup) {
+      await this.restoreSession();
+      this.needsSetup = false;
+    }
+    await this.catchUp();
+  }
+
+  private async catchUp(): Promise<void> {
+    const { frameTree } = await this.sendNow<{ frameTree: FrameNode & { frame: { loaderId?: string } } }>("Page.getFrameTree");
+    const main = frameTree.frame;
+    if (this.mainFrameId !== main.id || this.mainLoaderId !== (main.loaderId ?? null)) this.commitMain(main);
+    const ready = await this.sendNow<EvalResult>("Runtime.evaluate", { expression: "document.readyState", returnByValue: true }).catch(() => null);
+    const state = ready?.result?.value;
+    if (state === "interactive" || state === "complete") this.onDocumentLoad("dom");
+    if (state === "complete") this.onDocumentLoad("load");
+  }
+
+  private commitMain(frame: { id: string; url: string; loaderId?: string }): void {
+    this.currentUrl = frame.url;
+    this.mainFrameId = frame.id;
+    this.mainLoaderId = typeof frame.loaderId === "string" ? frame.loaderId : null;
+    this.forgetAllWorlds();
+    this.onMainCommitted();
+    this.watch.navigated();
+    this.onVisit(frame.url);
   }
 
   on(event: PageEvent, listener: Listener): this {
@@ -485,7 +573,29 @@ export class Page {
   }
 
   async send<T = Record<string, any>>(method: string, params: CdpParams = {}, sessionId?: string): Promise<T> {
-    if (this.phase === "closed") throw new Error(`Tab ${this.targetId} is closed`);
+    for (;;) {
+      if (this.recovering) await this.recovering;
+      try {
+        const result = await this.sendNow<T>(method, params, sessionId);
+        this.troubleSince = null;
+        return result;
+      } catch (error) {
+        if (this.phase !== "live" || !BLOCKED_BY_EXTENSION.test(error instanceof Error ? error.message : String(error))) throw error;
+        await this.recover(false);
+      }
+    }
+  }
+
+  private sendNow<T = Record<string, any>>(method: string, params: CdpParams = {}, sessionId?: string): Promise<T> {
+    if (this.phase === "closed") return Promise.reject(this.goneError());
+    return this.dispatch<T>(method, params, sessionId);
+  }
+
+  private goneError(): Error {
+    return this.endReason === "blocked" ? new Error(`Tab ${this.targetId}: ${this.blockedReason}`) : new Error(`Tab ${this.targetId} is closed`);
+  }
+
+  private async dispatch<T>(method: string, params: CdpParams, sessionId: string | undefined): Promise<T> {
     if (method === "Input.dispatchMouseEvent" && !sessionId && params.type !== "mouseWheel") this.lastMouse = { x: Number(params.x) || 0, y: Number(params.y) || 0 };
     if (method === "Input.dispatchMouseEvent" && this.overlayLive()) {
       if (params.type === "mousePressed") await this.showPointer(params, sessionId, true);
@@ -572,10 +682,12 @@ export class Page {
   async addInitScript(source: string | (() => void)): Promise<void> {
     const script = typeof source === "function" ? `(${source.toString()})()` : source;
     await this.send("Page.addScriptToEvaluateOnNewDocument", { source: script });
+    this.initScripts.push(script);
   }
 
   async setViewportSize(size: { width: number; height: number }): Promise<void> {
     await this.send("Emulation.setDeviceMetricsOverride", { ...size, deviceScaleFactor: 1, mobile: false });
+    this.viewport = { width: size.width, height: size.height };
   }
 
   async setOffline(offline: boolean): Promise<void> {
@@ -827,6 +939,10 @@ export class Page {
   }
 
   async close(): Promise<void> {
+    if (this.takeBlockedTab()) {
+      await this.bridge.request(this.ownership === "owned" ? "tabs.close" : "debugger.detach", { tabId: this.tabId }).catch(() => undefined);
+      return;
+    }
     if (this.phase !== "live") return;
     this.phase = "closing";
     if (this.ownership === "borrowed") {
@@ -840,6 +956,10 @@ export class Page {
   }
 
   async leaveOpen(agent?: string, agentPid?: number): Promise<void> {
+    if (this.takeBlockedTab()) {
+      await this.bridge.request("tabs.release", { tabId: this.tabId, ...(agent ? { agent } : {}), ...(agent && agentPid ? { agentPid } : {}) }).catch(() => undefined);
+      return;
+    }
     if (this.phase !== "live") return;
     this.phase = "closing";
     await this.restoreOnline();
@@ -847,6 +967,12 @@ export class Page {
     if (this.isClosed()) return;
     this.teardown("released");
     await this.bridge.request("tabs.release", { tabId: this.tabId, ...(agent ? { agent } : {}), ...(agent && agentPid ? { agentPid } : {}) }).catch(() => undefined);
+  }
+
+  private takeBlockedTab(): boolean {
+    if (this.endReason !== "blocked" || this.blockedTabTaken) return false;
+    this.blockedTabTaken = true;
+    return true;
   }
 
   private teardown(reason: EndReason): void {
@@ -863,6 +989,7 @@ export class Page {
   }
 
   private closedError(what: string): Error {
+    if (this.endReason === "blocked") return new Error(`Tab ${this.targetId} stopped responding ${what}: ${this.blockedReason}`);
     return new Error(this.endReason === "released" ? `Tab ${this.targetId} was released ${what}` : `Tab ${this.targetId} closed ${what}`);
   }
 
@@ -896,6 +1023,7 @@ export class Page {
   }
 
   async gate(): Promise<boolean> {
+    if (this.phase === "closed") throw this.goneError();
     if (this.phase !== "live") throw new Error(`Tab ${this.targetId} is closed`);
     await this.watchReady;
     return this.control.gate();
@@ -1551,13 +1679,7 @@ export class Page {
         break;
       case "Page.frameNavigated":
         if (!params.frame?.parentId) {
-          this.currentUrl = params.frame.url;
-          this.mainFrameId = params.frame.id;
-          this.mainLoaderId = typeof params.frame.loaderId === "string" ? params.frame.loaderId : null;
-          this.forgetAllWorlds();
-          this.onMainCommitted();
-          this.watch.navigated();
-          this.onVisit(params.frame.url);
+          this.commitMain(params.frame);
         } else {
           this.forgetWorld(params.frame.id);
         }
@@ -1589,7 +1711,8 @@ export class Page {
         this.onDialog(params);
         break;
       case "__detached":
-        this.teardown("detached");
+        if (params.reason === "target_closed" && !this.bridge.headless && this.phase === "live") void this.recover(true);
+        else this.teardown("detached");
         break;
     }
   }

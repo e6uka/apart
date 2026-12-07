@@ -282,7 +282,13 @@ function attachTab(tabId: number, requester: WebSocket): Promise<void> {
         return;
       }
       setDebugger(tabId, "attached");
-    }, (error) => {
+    }, async (error) => {
+      const ours = /Another debugger is already attached/.test(String(error?.message ?? error))
+        && await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", { expression: "0" }).then(() => true, () => false);
+      if (ours && socket === requester) {
+        setDebugger(tabId, "attached");
+        return;
+      }
       setDebugger(tabId, "none");
       throw error;
     });

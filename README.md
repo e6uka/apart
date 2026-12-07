@@ -342,6 +342,7 @@ apart assumes the person, or agent, writing scripts is trusted, and that web pag
 ## Limitations
 
 - In your Chrome, apart cannot open or control `chrome://` pages, the Chrome Web Store or other extensions' pages: Chrome does not let extensions debug them. Headless runs can, so use `--headless` for those.
+- In your Chrome, apart cannot control a tab while another extension has its own frame in the page, such as a password manager's autofill menu or Chrome's PDF viewer: Chrome blocks it. apart waits up to 15 seconds for the frame to close, so a menu that opens and closes doesn't end the run, then stops with an error naming the cause. For a menu that stays open, turn the extension off for that site or use `--headless`. For PDFs, set Chrome to download them (Settings › Privacy and security › Site settings › PDF documents) so they arrive as downloads.
 - In your Chrome, Chrome shows an "apart started debugging this browser" bar while a script runs. Chrome shows it for every extension that uses the debugger, and only a Chrome launch flag hides it. Headless runs show nothing.
 - Frames: snapshots go four frames deep and include up to 20 frames; deeper or extra frames are left out.
 - Watching the console turns on Chrome's Runtime domain while a console listener exists or `consoleMessages()` is running. A few anti-bot scripts can tell that DevTools is open from that, so leave the console alone on sites that block automation. Network watching is not known to be visible to pages.
