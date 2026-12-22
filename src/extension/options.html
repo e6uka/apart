@@ -113,6 +113,18 @@
       </ol>
     </section>
 
+    <section class="section" aria-labelledby="native-title">
+      <h2 id="native-title">Private connection</h2>
+      <p>Normally apart connects through a port on this computer, which another program could take while apart is not running. With this on, the browser starts apart's own helper instead, and never uses the port.</p>
+      <form class="panel field" id="native-form">
+        <fieldset class="choices" id="native-choices" disabled>
+          <legend class="visually-hidden">Private connection</legend>
+          <label class="choice"><input type="checkbox" name="native"><span><strong>Use the private connection</strong><span>Needs apart setup to have run on this computer. The browser asks you to allow it once.</span></span></label>
+        </fieldset>
+        <p class="message" id="native-message" role="alert"></p>
+      </form>
+    </section>
+
     <section class="section" aria-labelledby="port-title">
       <h2 id="port-title">Daemon port</h2>
       <p>Change this only if something else on your computer already uses port 27170.</p>

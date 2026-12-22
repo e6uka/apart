@@ -172,6 +172,7 @@ export type CliRequest =
   | { type: "run"; code: string; timeoutMs?: number; browser?: RunBrowser; agent?: string; agentPid?: number }
   | { type: "status" }
   | { type: "stop"; pid?: number }
+  | { type: "extension"; origin: string; pid: number }
   | { type: "config-changed" };
 
 export interface DaemonStatus {

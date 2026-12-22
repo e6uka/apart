@@ -4,6 +4,8 @@ import net from "node:net";
 import path from "node:path";
 import type { BrowserBackend } from "./backend";
 import { ExtensionBridge, type ExtensionConnection } from "./bridge";
+import { NativeLink } from "./native-link";
+import { refreshLauncher } from "./native-install";
 import { openBrowser, profileOpen, ProfileNames } from "./profiles";
 import { HeadlessBrowser } from "./headless";
 import { SingleFlight } from "../shared/async";
@@ -290,7 +292,12 @@ export async function runDaemon(options: { port: number; version: string; checkU
     socket.on("close", () => gone.abort());
     let buffer = "";
     socket.setEncoding("utf8");
+    let native: NativeLink | null = null;
     socket.on("data", (chunk: string) => {
+      if (native) {
+        native.receive(chunk);
+        return;
+      }
       buffer += chunk;
       let newline = buffer.indexOf("\n");
       while (newline >= 0) {
@@ -307,6 +314,14 @@ export async function runDaemon(options: { port: number; version: string; checkU
         }
         if (!request || typeof request !== "object") {
           socket.destroy();
+          return;
+        }
+        if (request.type === "extension") {
+          native = new NativeLink(socket);
+          bridge.acceptNative(native, request.origin, request.pid);
+          const rest = buffer;
+          buffer = "";
+          if (rest) native.receive(rest);
           return;
         }
         if (request.type === "status") write(socket, status());
@@ -363,6 +378,7 @@ export async function runDaemon(options: { port: number; version: string; checkU
     throw error;
   }
   phase = "running";
+  void refreshLauncher({ script: process.argv[1] }).catch((error) => log(`could not refresh the private connection helper: ${error instanceof Error ? error.message : String(error)}`));
   log(`accepting CLI connections on ${endpoint}`);
   void pruneRuns();
 }

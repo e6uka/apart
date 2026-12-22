@@ -73,6 +73,7 @@ Everything the developer dashboard asks for, ready to paste. The store shows the
 | `tabGroups` | To put tabs apart opens in a labelled "apart" group, so the user can tell them apart from their own tabs. |
 | `alarms` | To reconnect to the apart program on the user's computer after Chrome suspends the service worker. |
 | `storage` | To keep the user's port setting, site access lists and the local history of recent runs shown in the activity log. |
+| `nativeMessaging` (optional) | Asked for only when the user turns on "Use the private connection" in Settings. The browser then starts the apart program on the user's computer directly, instead of the extension connecting to a local port that another program could take. |
 | `downloads` | When a script the user runs downloads a file, to find where Chrome saved it so the apart program on the user's computer can copy it into that run's folder. Only downloads that finish while a script is running are looked at, and nothing is sent anywhere else. |
 
 **Remote code:**
