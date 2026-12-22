@@ -160,7 +160,7 @@ The extension's Settings, under **Site access**, hold two lists for each browser
 
 A site covers its subdomains, and `localhost` covers `127.0.0.1` and `[::1]`. The extension enforces both lists itself, and only its own popup and Settings can change them, so neither a script nor the daemon can. Headless runs are not affected: they are signed out and never use your profile.
 
-If a tab moves to a refused site while a script runs, through a link or a redirect, the extension lets go of it. A refused site inside a frame is left out of snapshots, and its network traffic is not reported, but it still shows in screenshots of the page around it.
+If a tab moves to a refused site while a script runs, through a link or a redirect, the extension lets go of it. A refused site inside a frame is left out of snapshots, and its network traffic is not reported, but it still shows in screenshots and PDFs of the page around it. When the frame and the page share a parent domain, such as `mail.example.com` inside `docs.example.com`, the browser runs them together and the extension cannot separate them, so the whole page is refused until you allow the framed site.
 
 ### Optional: gstack
 

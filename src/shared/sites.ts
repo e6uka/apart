@@ -119,16 +119,23 @@ export function refuseUrl(raw: string, policy: SitePolicy, grants: SiteGrants, n
   return { reason: "not-allowed", site: url?.protocol === "file:" ? "Files on this computer" : raw.slice(0, 80) };
 }
 
-function hostPattern(sites: readonly string[]): string {
+function sitePattern(sites: readonly string[], before: string, after: string): string {
   const names = sites.flatMap((site) => (site === LOCALHOST ? [site, "127.0.0.1", "[::1]"] : [site]));
-  return `/(^|\\.)(${names.map((name) => name.replace(/[.[\]\\/]/g, "\\$&")).join("|")})\\.*$/i.test(location.hostname)`;
+  return `/${before}(${names.map((name) => name.replace(/[.[\]\\/]/g, "\\$&")).join("|")})\\.*${after}$/i`;
 }
 
 export function initScriptGuard(policy: SitePolicy, grants: SiteGrants, now: number): string {
   const locked = policy.locked.filter((site) => lockedSite(site === LOCALHOST ? "localhost" : site, { locked: [site], allowed: null }, grants, now));
   const conditions: string[] = [];
-  if (locked.length) conditions.push(hostPattern(locked));
-  if (policy.allowed) conditions.push(`location.hostname!==""${policy.allowed.length ? `&&!${hostPattern(policy.allowed)}` : ""}`);
+  const host = (sites: readonly string[]) => sitePattern(sites, "(^|\\.)", "");
+  const origin = (sites: readonly string[]) => sitePattern(sites, "^[a-z]+:\\/\\/([^\\/]*\\.)?", "(:\\d+)?");
+  const ancestors = (test: string) => `[].some.call(location.ancestorOrigins||[],o=>${test})`;
+  if (locked.length) conditions.push(`${host(locked)}.test(location.hostname)`, ancestors(`${origin(locked)}.test(o)`));
+  if (policy.allowed) {
+    const { allowed } = policy;
+    conditions.push(`location.hostname!==""${allowed.length ? `&&!${host(allowed)}.test(location.hostname)` : ""}`);
+    conditions.push(ancestors(`o!=="null"${allowed.length ? `&&!${origin(allowed)}.test(o)` : ""}`));
+  }
   return conditions.length ? `if(${conditions.map((condition) => `(${condition})`).join("||")})throw"apart: this site is not open to scripts";\n` : "";
 }
 

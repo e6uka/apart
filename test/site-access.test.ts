@@ -96,6 +96,18 @@ describe.skipIf(!enabled)("site access in Chrome", () => {
       }
       res.setHeader("content-type", "text/html");
       if (host.endsWith("github.com")) res.setHeader("set-cookie", "token=supersecret");
+      if (req.url === "/clicked") {
+        res.end(`<!doctype html><h1>private text</h1><iframe srcdoc="<p>inner</p>"></iframe><script>const f = document.createElement("iframe"); document.body.append(f);</script>`);
+        return;
+      }
+      if (req.url === "/sibling") {
+        res.end(`<!doctype html><h1>open text</h1><iframe src="${at("mail.open.test", "/inbox")}"></iframe>`);
+        return;
+      }
+      if (host === "mail.open.test") {
+        res.end("<!doctype html><h1>private text</h1>");
+        return;
+      }
       const body = req.url === "/frame" ? `<iframe src="${at("github.com", "/embed")}"></iframe>` : `<a id="go" href="${at("github.com", "/clicked")}">go</a>`;
       res.end(`<!doctype html><title>${host}</title><h1>${host.endsWith("github.com") ? "private text" : "open text"}</h1>${body}`);
     });
@@ -155,16 +167,17 @@ describe.skipIf(!enabled)("site access in Chrome", () => {
       await sleep(500);
       console.log((await snapshot(pg)).tree);
       console.log(headers.join("\\n"));
-      for (const [method, params] of [["Network.getAllCookies", {}], ["Storage.getCookies", {}], ["Network.getCookies", { urls: ["https://github.com/"] }]]) {
+      for (const [method, params] of [["Network.getAllCookies", {}], ["Storage.getCookies", {}], ["Network.getCookies", { urls: ["https://github.com/"] }], ["Page.captureSnapshot", {}]]) {
         console.log(method + "=" + await pg._sendToTarget(method, params).then(JSON.stringify, () => "refused"));
       }
+      console.log("DEFAULT=" + JSON.stringify(await pg._sendToTarget("Network.getCookies", {})));
     `;
     const result = await run(script);
     expect(result.error).toBeUndefined();
     expect(result.text).toContain("open text");
     expect(result.text).not.toContain("private text");
     expect(result.text).not.toContain("supersecret");
-    expect(result.text.match(/=refused/g)).toHaveLength(3);
+    expect(result.text.match(/=refused/g)).toHaveLength(4);
     await inExtension(`chrome.storage.local.set({ siteAccess: { locked: [], allowed: null } }).then(() => new Promise((r) => setTimeout(() => r(true), 100)))`);
     const unlocked = await run(script);
     expect(unlocked.text).toContain("private text");
@@ -177,7 +190,7 @@ describe.skipIf(!enabled)("site access in Chrome", () => {
     seen.length = 0;
     const result = await run(`
       const pg = await openTab(${JSON.stringify(at("open.test"))});
-      await installPageScript(pg, "new Image().src = '${at("open.test")}ran-on-' + location.hostname");
+      await installPageScript(pg, "new Image().src = '${at("open.test")}ran-on-' + parent.location.hostname");
       await pg.reload();
       await sleep(300);
       await pg.click("#go").catch(() => {});
@@ -188,6 +201,27 @@ describe.skipIf(!enabled)("site access in Chrome", () => {
     expect(seen).toContain("github.com/clicked");
     expect(seen).not.toContain("open.test/ran-on-github.com");
   }, 40000);
+
+  it("keeps out of a locked subdomain framed by its sibling", async () => {
+    const script = `
+      const pg = await openTab();
+      await pg.goto(${JSON.stringify(at("docs.open.test", "/sibling"))}).catch((error) => console.log("GOTO=" + error.message));
+      await sleep(500);
+      for (const [name, read] of [
+        ["snapshot", async () => (await snapshot(pg)).tree],
+        ["frame", async () => pg.frameLocator("iframe").locator("h1").innerText()],
+        ["dom", async () => JSON.stringify(await pg._sendToTarget("DOM.getDocument", { depth: -1, pierce: true }))],
+      ]) console.log(name + "=" + await read().catch((error) => "failed: " + error.message));
+    `;
+    await reset();
+    await inExtension(`chrome.storage.local.set({ siteAccess: { locked: ["mail.open.test"], allowed: null } }).then(() => new Promise((r) => setTimeout(() => r(true), 100)))`);
+    const locked = await run(script);
+    expect(locked.text).not.toContain("private text");
+    expect(locked.text).toMatch(/mail\.open\.test is locked/);
+    await inExtension(`chrome.storage.local.set({ siteAccess: { locked: [], allowed: null } }).then(() => new Promise((r) => setTimeout(() => r(true), 100)))`);
+    expect((await run(script)).text).toContain("private text");
+    await reset();
+  }, 60000);
 
   it("cannot open or attach to apart's own pages", async () => {
     await reset();

@@ -16,6 +16,7 @@ export class SiteGuard {
   private expiry: ReturnType<typeof setTimeout> | undefined;
   private readonly sessions = new Map<string, string>();
   private readonly hiddenRequests = new Map<number, Set<string>>();
+  private readonly frames = new Map<string, Map<string, string[]>>();
   readonly scripted = new Set<number>();
   readonly ready: Promise<void>;
 
@@ -89,7 +90,8 @@ export class SiteGuard {
     if (typeof params.requestId === "string" && this.hiddenRequests.get(tabId)?.has(params.requestId)) throw new SiteRefusedError("That request went to a site scripts may not use in this browser.");
   }
 
-  prepare(tabId: number, method: string, params: Params): Params {
+  prepare(tabId: number, method: string, params: Params, url: string): Params {
+    if (method === "Network.getCookies" && !Array.isArray(params.urls)) return { ...params, urls: [url] };
     if (method !== "Page.addScriptToEvaluateOnNewDocument") return params;
     this.scripted.add(tabId);
     return { ...params, source: guardInitScript(String(params.source ?? ""), this.policy, this.grants, Date.now()) };
@@ -111,7 +113,53 @@ export class SiteGuard {
   forget(tabId: number): void {
     this.hiddenRequests.delete(tabId);
     this.scripted.delete(tabId);
-    for (const key of this.sessions.keys()) if (key.startsWith(`${tabId}:`)) this.sessions.delete(key);
+    for (const known of [this.sessions, this.frames]) for (const key of known.keys()) if (key.startsWith(`${tabId}:`)) known.delete(key);
+  }
+
+  knowsFrames(tabId: number, sessionId = ""): boolean {
+    return this.frames.has(this.sessionKey(tabId, sessionId));
+  }
+
+  noteFrameTree(tabId: number, sessionId: string | undefined, tree: Params | undefined): void {
+    const key = this.sessionKey(tabId, sessionId ?? "");
+    const frames = this.frames.get(key) ?? new Map<string, string[]>();
+    this.frames.set(key, frames);
+    const visit = (node: Params | undefined) => {
+      if (node?.frame) this.noteFrame(frames, node.frame);
+      for (const child of node?.childFrames ?? []) visit(child);
+    };
+    visit(tree);
+  }
+
+  private noteFrame(frames: Map<string, string[]>, frame: Params): void {
+    frames.set(String(frame.id), [frame.url, frame.securityOrigin].filter((url): url is string => typeof url === "string" && url.includes(":")));
+  }
+
+  private refusedFrame(tabId: number, sessionId = ""): SiteRefusal | null {
+    for (const urls of this.frames.get(this.sessionKey(tabId, sessionId))?.values() ?? []) {
+      for (const url of urls) {
+        const refusal = this.refusal(url);
+        if (refusal) return refusal;
+      }
+    }
+    return null;
+  }
+
+  assertFrames(tabId: number, sessionId?: string): void {
+    const refusal = this.refusedFrame(tabId, sessionId);
+    if (!refusal) return;
+    this.askFor(refusal);
+    throw new SiteRefusedError(this.explain(refusal));
+  }
+
+  private trackFrame(tabId: number, sessionId: string | undefined, method: string, params: Params): void {
+    const key = this.sessionKey(tabId, sessionId ?? "");
+    if (method === "Page.frameDetached") this.frames.get(key)?.delete(String(params.frameId));
+    if (method !== "Page.frameNavigated" || !params.frame?.id) return;
+    const frames = this.frames.get(key) ?? new Map<string, string[]>();
+    if (!params.frame.parentId) frames.clear();
+    this.noteFrame(frames, params.frame);
+    if (frames.size > 1 || this.frames.has(key) || !params.frame.parentId) this.frames.set(key, frames);
   }
 
   private hideRequest(tabId: number, requestId: string): void {
@@ -135,6 +183,7 @@ export class SiteGuard {
 
   allowsEvent(source: { tabId: number; sessionId?: string }, method: string, params: Params): boolean {
     const { tabId, sessionId } = source;
+    this.trackFrame(tabId, sessionId, method, params);
     if (method === "Target.attachedToTarget") {
       const url = String(params.targetInfo?.url ?? "");
       this.noteSession(tabId, String(params.sessionId), url);
@@ -142,6 +191,7 @@ export class SiteGuard {
     }
     if (method === "Target.detachedFromTarget") {
       this.sessions.delete(this.sessionKey(tabId, String(params.sessionId)));
+      this.frames.delete(this.sessionKey(tabId, String(params.sessionId)));
       return true;
     }
     if (method === "Page.frameNavigated" && sessionId && params.frame?.id) {
@@ -149,6 +199,7 @@ export class SiteGuard {
       if (known !== undefined && !params.frame.parentId) this.noteSession(tabId, sessionId, String(params.frame.url ?? ""));
     }
     if (sessionId && this.refusal(this.sessions.get(this.sessionKey(tabId, sessionId)) ?? "")) return false;
+    if (!/^(?:Page\.(?:frame|lifecycle|loadEvent|domContent|javascriptDialog)|Target\.|Network\.)/.test(method) && this.refusedFrame(tabId, sessionId)) return false;
     return !method.startsWith("Network.") || !this.networkHidden(tabId, method, params);
   }
 }

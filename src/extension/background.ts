@@ -224,10 +224,11 @@ function assertNavigable(url: unknown): void {
   }
 }
 
-async function assertTabOpen(tabId: number): Promise<void> {
+async function assertTabOpen(tabId: number): Promise<string> {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
   if (!tab) throw new Error(`No tab with given id ${tabId}`);
   sites.assertUrl(tabUrl(tab));
+  return tabUrl(tab);
 }
 
 async function blockTab(tabId: number, message: string): Promise<void> {
@@ -257,22 +258,39 @@ async function recheckTabs(): Promise<void> {
   }
 }
 
-async function assertSessionOpen(tabId: number, sessionId: string): Promise<void> {
+async function assertSessionOpen(tabId: number, sessionId: string): Promise<string> {
   const { targetInfo } = await chrome.debugger.sendCommand({ tabId, sessionId } as chrome.debugger.DebuggerSession, "Target.getTargetInfo") as { targetInfo: { url: string } };
   sites.noteSession(tabId, sessionId, targetInfo.url);
   sites.assertUrl(targetInfo.url);
+  return targetInfo.url;
+}
+
+async function learnFrames(target: chrome.debugger.DebuggerSession, tabId: number, sessionId: string | undefined): Promise<void> {
+  if (sites.knowsFrames(tabId, sessionId)) return;
+  const hasPage = await within(chrome.debugger.sendCommand(target, "Page.enable"), "Page.enable").then(() => true, (error) => {
+    if (sessionId && /wasn't found|not found|not supported/i.test(String(error?.message ?? error))) return false;
+    throw error;
+  });
+  const answer = hasPage ? await within(chrome.debugger.sendCommand(target, "Page.getFrameTree"), "Page.getFrameTree") as { frameTree?: Record<string, any> } | undefined : undefined;
+  sites.noteFrameTree(tabId, sessionId, answer?.frameTree);
 }
 
 async function sendCommand(tabId: number, sessionId: string | undefined, method: string, params: Record<string, any>): Promise<unknown> {
   sites.assertCommand(method, params);
   sites.assertRequest(tabId, params);
-  const check = async () => {
-    await assertTabOpen(tabId);
-    if (sessionId) await assertSessionOpen(tabId, sessionId);
-  };
-  await check();
   const target: chrome.debugger.DebuggerSession = sessionId ? { tabId, sessionId } : { tabId };
-  const result = await chrome.debugger.sendCommand(target, method, sites.prepare(tabId, method, params));
+  const leavesPage = /^(?:Page\.(?:navigate|reload|navigateToHistoryEntry|getNavigationHistory|handleJavaScriptDialog|enable)|Target\.setAutoAttach)$/.test(method);
+  const check = async () => {
+    const tabAddress = await assertTabOpen(tabId);
+    const address = sessionId ? await assertSessionOpen(tabId, sessionId) : tabAddress;
+    if (!leavesPage) {
+      await learnFrames(target, tabId, sessionId);
+      sites.assertFrames(tabId, sessionId);
+    }
+    return address;
+  };
+  const address = await check();
+  const result = await chrome.debugger.sendCommand(target, method, sites.prepare(tabId, method, params, address));
   await check().catch((error) => {
     if (error instanceof SiteRefusedError) throw error;
   });

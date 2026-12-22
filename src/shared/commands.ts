@@ -8,7 +8,7 @@ const OPEN_METHODS = new Set(["Target.setAutoAttach", "Target.getTargetInfo", "B
 
 const CLOSED_METHODS = new Set([
   "Network.getAllCookies", "Network.clearBrowserCookies", "Network.loadNetworkResource", "Network.setRequestInterception", "Network.continueInterceptedRequest",
-  "Network.getResponseBodyForInterception", "Network.takeResponseBodyForInterceptionAsStream", "Page.addScriptToEvaluateOnLoad", "Page.getCookies",
+  "Network.getResponseBodyForInterception", "Network.takeResponseBodyForInterceptionAsStream", "Page.addScriptToEvaluateOnLoad", "Page.captureSnapshot", "Page.disable", "Page.getCookies",
 ]);
 
 const COOKIE_WRITES = new Set(["Network.setCookie", "Network.setCookies", "Network.deleteCookies"]);
