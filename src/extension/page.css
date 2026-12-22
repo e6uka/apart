@@ -97,3 +97,11 @@ label.invalid { color: var(--error); }
 .state-box code { color: var(--text); }
 .row-skeleton { padding: 16px; border-top: 1px solid var(--line); }
 .row-skeleton:first-child { border-top: 0; }
+
+.site-field { position: relative; padding-bottom: 28px; }
+.site-field .help { margin: 0 0 8px; min-height: 0; }
+.site-list { display: block; width: 100%; min-height: 0; padding: 10px 12px; font: 400 14px/1.6 var(--mono); resize: vertical; }
+.field-error { position: absolute; left: 0; right: 0; bottom: 4px; font-size: 13px; line-height: 20px; color: var(--error); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#allowed-field { margin-top: 16px; }
+.site-actions { margin-top: 16px; }
+#allowed-field:not([hidden]) + .site-actions { margin-top: 0; }

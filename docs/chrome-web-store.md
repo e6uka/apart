@@ -33,6 +33,7 @@ Everything the developer dashboard asks for, ready to paste. The store shows the
 > What you get in the browser:
 > • A toolbar popup that shows whether your terminal can reach Chrome, with the command to run when it cannot.
 > • An activity log of every run, the pages it opened, whether it ran in your Chrome or headless, and any error, with search and filters.
+> • Site access you control: webmail, banks, cloud consoles and similar sites stay locked to scripts until you click Allow for 1 hour, and you can limit scripts to a list of sites.
 > • A settings page with the connection details, the default browser and a setup checklist.
 >
 > What it will not do:
@@ -68,10 +69,10 @@ Everything the developer dashboard asks for, ready to paste. The store shows the
 | Permission | Justification |
 | --- | --- |
 | `debugger` | The extension's core function. apart's scripts click, type, read page content and take screenshots in tabs, which needs the Chrome DevTools Protocol. It attaches only to tabs the user's script opened or the user explicitly handed to a script, and detaches when the script ends. |
-| `tabs` | To open tabs for a script, close them when it ends, and list open tabs when a script asks to work in one the user chooses. |
+| `tabs` | To open tabs for a script, close them when it ends, list open tabs when a script asks to work in one the user chooses, and check each tab's address against the sites the user has locked. |
 | `tabGroups` | To put tabs apart opens in a labelled "apart" group, so the user can tell them apart from their own tabs. |
 | `alarms` | To reconnect to the apart program on the user's computer after Chrome suspends the service worker. |
-| `storage` | To keep the user's port setting and the local history of recent runs shown in the activity log. |
+| `storage` | To keep the user's port setting, site access lists and the local history of recent runs shown in the activity log. |
 | `downloads` | When a script the user runs downloads a file, to find where Chrome saved it so the apart program on the user's computer can copy it into that run's folder. Only downloads that finish while a script is running are looked at, and nothing is sent anywhere else. |
 
 **Remote code:**

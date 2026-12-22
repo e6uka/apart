@@ -1,4 +1,5 @@
 import { bindStatusActions, browserLabel, escapeHtml, icon, onStateChange, readState, relativeTime, renderStatusCard, resultBadge, duration, runBrowser, runTitle } from "./ui/common";
+import { bindSites } from "./ui/sites";
 
 const statusRoot = document.getElementById("status") as HTMLElement;
 const recentRoot = document.getElementById("recent") as HTMLElement;
@@ -30,5 +31,6 @@ async function render(): Promise<void> {
 }
 
 bindStatusActions(statusRoot);
+bindSites();
 onStateChange(() => void render());
 void render();

@@ -75,6 +75,7 @@ export interface ExtDetached {
   type: "detached";
   tabId: number;
   reason: string;
+  message?: string;
 }
 
 export interface DaemonInfo {

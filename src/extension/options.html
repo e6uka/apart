@@ -75,6 +75,34 @@
       </form>
     </section>
 
+    <section class="section" aria-labelledby="site-access-title">
+      <h2 id="site-access-title">Site access</h2>
+      <p>Applies to this browser only, and only here: scripts cannot change it. Adding a site covers its subdomains too.</p>
+      <form class="panel field" id="sites-form" novalidate>
+        <div class="site-field">
+          <label for="locked-sites">Locked sites</label>
+          <p class="help" id="locked-help">Scripts cannot use these until you click the apart icon and choose Allow for 1 hour.</p>
+          <textarea class="input site-list" id="locked-sites" rows="8" spellcheck="false" autocomplete="off" aria-describedby="locked-help" disabled></textarea>
+          <p class="field-error" id="locked-sites-error"></p>
+        </div>
+        <fieldset class="choices" id="allowed-choices" disabled>
+          <legend class="visually-hidden">Which sites scripts may use</legend>
+          <label class="choice"><input type="radio" name="allowed" value="any"><span><strong>Scripts may use any site</strong><span>Except the locked ones above.</span></span></label>
+          <label class="choice"><input type="radio" name="allowed" value="only"><span><strong>Scripts may use only the sites I list</strong><span>List localhost to keep this browser for local development.</span></span></label>
+        </fieldset>
+        <div class="site-field" id="allowed-field" hidden>
+          <label for="allowed-sites">Allowed sites</label>
+          <textarea class="input site-list" id="allowed-sites" rows="4" spellcheck="false" autocomplete="off" placeholder="localhost"></textarea>
+          <p class="field-error" id="allowed-sites-error"></p>
+        </div>
+        <div class="field-row site-actions">
+          <button class="button primary" type="submit" id="sites-save" disabled>Save</button>
+          <button class="button" type="button" id="sites-restore" disabled>Use the suggested locked sites</button>
+        </div>
+        <p class="message" id="sites-message" role="alert"></p>
+      </form>
+    </section>
+
     <section class="section" aria-labelledby="setup-title">
       <h2 id="setup-title">First-time setup</h2>
       <ol class="steps">
@@ -104,7 +132,8 @@
         <ul class="kept">
           <li>The last 200 runs: when they ran, which browser they used, how long they took, whether they worked, and any error.</li>
           <li>The pages each run opened, without query strings or anything after a #.</li>
-          <li>Your port setting, default browser and the connection status.</li>
+          <li>Your port setting, default browser, site access lists and the connection status.</li>
+          <li>Until the browser closes: which locked sites you allowed, and the last one a script asked for.</li>
           <li>Nothing else. It stays in this browser and in apart's folder on your computer, and is never sent anywhere. Clearing removes it from both.</li>
         </ul>
         <div class="confirm-row" id="clear-row">

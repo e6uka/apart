@@ -149,6 +149,19 @@ An agent lets go of its tabs when it ends. apart records the agent's process (`A
 
 Subagents started by one Claude Code session share its session and its process, so apart cannot tell them apart. Have each subagent pass its own `--agent` name if they should not share tabs. Their tabs are then let go when the whole session ends.
 
+### Site access
+
+Some sites are locked to scripts until you say otherwise: webmail, password managers, banks, payment and cloud consoles, and code hosts such as GitHub. A script that tries one stops with an error naming the site. To let scripts in, click the apart icon in the browser's toolbar and choose **Allow for 1 hour** next to the site. The popup also offers this for the site in the tab you are looking at, and **Lock now** closes it early. Restarting the browser closes every site you allowed.
+
+The extension's Settings, under **Site access**, hold two lists for each browser:
+
+- **Locked sites.** Add your own bank, or remove a site your scripts use unattended, such as in a scheduled job.
+- **Allowed sites.** Choose *Scripts may use only the sites I list* to limit a browser. With `localhost` as the only entry, scripts can use that browser for local development and nothing else.
+
+A site covers its subdomains, and `localhost` covers `127.0.0.1` and `[::1]`. The extension enforces both lists itself, and only its own popup and Settings can change them, so neither a script nor the daemon can. Headless runs are not affected: they are signed out and never use your profile.
+
+If a tab moves to a refused site while a script runs, through a link or a redirect, the extension lets go of it. A refused site inside a frame is left out of snapshots, and its network traffic is not reported, but it still shows in screenshots of the page around it.
+
 ### Optional: gstack
 
 If you use [gstack](https://github.com/garrytan/gstack), its `/browse`, `/scrape`, `/qa` and `/design-review` skills can run through apart instead of gstack's own browser, so their runs appear in apart's Activity page. They look for a command named `aside` (on `PATH` or at `~/.local/bin/aside`), so install apart under that name as well:
@@ -216,7 +229,7 @@ Each `repl` call is a fresh session. Variables do not persist between calls. Tab
 - `pdf({ path, format, landscape, printBackground, margin, pageRanges })` → `Buffer`
 - `setViewportSize({ width, height })`, `bringToFront()`, `keyboard.press(key)`, `keyboard.type(text)`, `keyboard.insertText(text)`, `mouse.click(x, y)`
 - `setOffline(offline)`, `isOffline()` — cut the tab off from the network (Chrome DevTools' Offline mode) or bring it back. It covers the page, its frames and its workers: requests fail, `navigator.onLine` is `false` and the page gets `offline` and `online` events. Other tabs stay online, and apart brings the tab back online when the script lets go of it.
-- `_sendToTarget(method, params)` — raw DevTools Protocol command
+- `_sendToTarget(method, params)` — raw DevTools Protocol command. In your own browser, commands that reach beyond the tab's site are refused, such as `Network.getAllCookies` and the `Fetch`, `Storage` and `Target` domains; headless runs allow them
 
 **Locator**
 
@@ -333,6 +346,7 @@ apart assumes the person, or agent, writing scripts is trusted, and that web pag
 - **The extension link.** The daemon accepts the extension only when the WebSocket `Origin` is one of apart's extension IDs. Web pages cannot set that header, but the link can be faked by other local programs in both directions:
   - *A program posing as the extension.* A local program can send that header, take the extension's place, see which URLs scripts open and feed back fake results. It cannot reach your real tabs that way.
   - *A program posing as the daemon.* The extension connects to whatever answers on its port and does not check that it is apart. A local program that takes the port while the daemon is not running can list your open tabs and control them, including signed-in ones. Ports are shared by everyone on the computer, so the program could belong to another user account. On a computer you share with people you don't trust, turn the extension off when you are not using apart.
+- **Site access.** The extension refuses [locked sites](#site-access), and any site missing from the allowed list if you set one, whatever the daemon asks. That holds against scripts, agents and a program posing as the daemon. It does not hold against a program running as you that changes the browser's own files or clicks in its windows.
 - **Tabs.** Scripts drive only tabs they opened or were explicitly given with `attachBrowserTab`. The daemon enforces this, not the extension, so it does not hold against a program posing as the daemon. Opened tabs stay open when the script ends (closed with `keep-tabs` off); tabs a script is still using close when the daemon disconnects.
 - **Profiles.** To name profiles, the daemon reads the browser's `Local State` file (profile names and which was used last) and the first kilobyte of cache entries in each profile folder, looking for the extension's own marker. It reads nothing else from your profiles, and keeps only names, folder paths and the browser's app path. It opens a browser only when a run asks for a profile that isn't connected.
 - **Headless.** The headless browser uses its own profile, never yours, and is controlled over a pipe to the daemon, so no debugging port is opened. Cookies set during headless runs stay in `~/.apart/headless-profile` between runs; delete that folder to sign out of everything there.
