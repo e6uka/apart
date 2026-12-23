@@ -110,7 +110,7 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
       return;
     }
     if (message.type === "event") this.emit(`tab:${message.tabId}`, { method: message.method, params: message.params, sessionId: message.sessionId });
-    else if (message.type === "detached") this.emit(`tab:${message.tabId}`, { method: "__detached", params: { reason: message.reason } });
+    else if (message.type === "detached") this.emit(`tab:${message.tabId}`, { method: "__detached", params: { reason: message.reason, ...(message.message ? { message: message.message } : {}) } });
   }
 
   close(code: number, reason: string): void {

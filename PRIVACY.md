@@ -1,6 +1,6 @@
 # Privacy policy
 
-_Last updated: 12 November 2026_
+_Last updated: 22 December 2026_
 
 This policy covers the apart Chrome extension and the apart command line tool. Both run entirely on your computer.
 
@@ -16,12 +16,17 @@ The extension only controls tabs that a script opened, in the "apart" tab group,
 
 When a script downloads a file, Chrome saves it as usual and the extension tells the daemon where, so the file can be copied into that run's folder. The extension only looks at downloads that finish while a script is running, and keeps what it saw in memory for two minutes.
 
+Some sites, such as webmail and banks, are locked until you allow them from the extension's popup. The extension does not pass the content, title or network traffic of a locked site to the daemon. It reads the address of the tab you are looking at when you open the popup, to offer to allow that site, and does not store it.
+
 ## What is stored, and where
 
 In this browser's extension storage (`chrome.storage.local`):
 
 - The last 200 runs: when each ran, how long it took, whether it worked, any error message, how many tabs it opened, and the addresses of the pages it visited, with query strings and anything after `#` removed.
+- Your site access lists: the sites scripts may not use without asking, and the sites they are limited to if you set that.
 - Your port setting, your default browser, the current connection status, the version of the daemon it is connected to, and the newest version the daemon found on npm.
+
+Until the browser closes (`chrome.storage.session`): the locked sites you allowed and when that ends, the last locked site a script asked for, and which tabs apart opened.
 
 On your computer, the apart command line tool keeps:
 

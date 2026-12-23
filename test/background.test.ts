@@ -44,6 +44,8 @@ interface Harness {
   existing: Map<number, any>;
   downloadChanged: ((delta: any) => void)[];
   finished: Map<number, any>;
+  updated: ((tabId: number, change: any) => void)[];
+  debuggerEvent: ((source: any, method: string, params: any) => void)[];
 }
 
 function storageArea(data: Record<string, any>) {
@@ -69,25 +71,28 @@ globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
   return timer;
 }) as typeof setTimeout;
 
-async function load(session: Record<string, any> = {}): Promise<Harness> {
+async function load(session: Record<string, any> = {}, stored: Record<string, any> = {}): Promise<Harness> {
   for (const timer of workerTimers) clearTimeout(timer);
   workerTimers.clear();
   vi.resetModules();
   FakeSocket.instances = [];
-  const local: Record<string, any> = {};
-  const harness: Harness = { local, session, tabsRemoved: [], attach: vi.fn(async () => undefined), detach: vi.fn(async () => undefined), sendCommand: vi.fn(async () => ({})), onChanged: [], onMessage: [], existing: new Map(), downloadChanged: [], finished: new Map() };
+  const local: Record<string, any> = { ...stored };
+  const harness: Harness = { local, session, tabsRemoved: [], attach: vi.fn(async () => undefined), detach: vi.fn(async () => undefined), sendCommand: vi.fn(async () => ({})), onChanged: [], onMessage: [], existing: new Map(), downloadChanged: [], finished: new Map(), updated: [], debuggerEvent: [] };
+  for (const id of [5, 100]) harness.existing.set(id, { id, windowId: 1, url: "about:blank" });
   const noEvent = { addListener: () => undefined };
   (globalThis as any).WebSocket = FakeSocket;
   (globalThis as any).fetch = async () => ({});
   (globalThis as any).caches = { open: async () => ({ match: async () => ({}), put: async () => undefined }) };
   (globalThis as any).chrome = {
     storage: { local: { ...storageArea(local) }, session: storageArea(session), onChanged: { addListener: (fn: any) => harness.onChanged.push(fn) } },
-    runtime: { getManifest: () => ({ version: "0.0.0" }), onInstalled: noEvent, onStartup: noEvent, onMessage: { addListener: (fn: any) => harness.onMessage.push(fn) }, openOptionsPage: () => undefined },
+    runtime: { id: "omkiljjaphabkenjdljjaopfdfadjgab", getManifest: () => ({ version: "0.0.0" }), onInstalled: noEvent, onStartup: noEvent, onMessage: { addListener: (fn: any) => harness.onMessage.push(fn) }, openOptionsPage: () => undefined },
     alarms: { get: async () => ({}), create: async () => undefined, onAlarm: noEvent },
-    debugger: { attach: harness.attach, detach: harness.detach, sendCommand: harness.sendCommand, onEvent: noEvent, onDetach: noEvent },
+    debugger: { attach: harness.attach, detach: harness.detach, sendCommand: harness.sendCommand, onEvent: { addListener: (fn: any) => harness.debuggerEvent.push(fn) }, onDetach: noEvent },
     downloads: { onChanged: { addListener: (fn: any) => harness.downloadChanged.push(fn) }, search: async ({ id }: { id: number }) => [harness.finished.get(id)] },
+    action: { setBadgeText: async () => undefined },
     tabs: {
       onRemoved: noEvent,
+      onUpdated: { addListener: (fn: any) => harness.updated.push(fn) },
       get: async (id: number) => harness.existing.get(id) ?? Promise.reject(new Error("no tab")),
       query: async () => [],
       update: async (id: number) => harness.existing.get(id) ?? { id, windowId: 1, url: "https://example.com/" },
@@ -259,5 +264,84 @@ describe("extension worker", () => {
     await settle();
     expect(harness.local.status.state).toBe("disconnected");
     expect(ws.sent.find((message) => message.id === 1)).toBeUndefined();
+  });
+
+  const attachedAt = async (url: string, session: Record<string, any> = {}, stored: Record<string, any> = {}) => {
+    const harness = await load(session, stored);
+    harness.existing.set(5, { id: 5, windowId: 1, url });
+    const ws = await connected(harness);
+    return { harness, ws, attached: await call(ws, 1, "debugger.attach", { tabId: 5 }) };
+  };
+
+  it("refuses to attach to a locked site and remembers what was asked for", async () => {
+    const { harness, attached } = await attachedAt("https://gist.github.com/x");
+    expect(attached.error).toMatch(/github\.com is locked in Chrome/);
+    expect(harness.attach).not.toHaveBeenCalled();
+    expect(harness.session.siteRequest.site).toBe("github.com");
+  });
+
+  it("refuses apart's own pages", async () => {
+    const own = "chrome-extension://omkiljjaphabkenjdljjaopfdfadjgab/popup.html";
+    const { ws, attached } = await attachedAt(own);
+    expect(attached.error).toMatch(/apart's own pages/);
+    for (const [method, params] of [["tabs.create", { url: own }], ["tabs.reuse", { url: own }], ["debugger.send", { tabId: 100, method: "Page.navigate", params: { url: own } }]] as const) {
+      expect((await call(ws, Math.random(), method, params)).error).toMatch(/apart's own pages/);
+    }
+  });
+
+  it("lets a locked site through while its grant lasts and lets go when it is withdrawn", async () => {
+    const until = Date.now() + 60000;
+    const { harness, ws, attached } = await attachedAt("https://github.com/x", { siteGrants: { "github.com": until } });
+    expect(attached.ok).toBe(true);
+    for (const listener of harness.onChanged) (listener as any)({ siteGrants: { newValue: {} } }, "session");
+    await settle();
+    expect(harness.detach).toHaveBeenCalledWith({ tabId: 5 });
+    expect(ws.sent.find((message) => message.type === "detached")?.message).toMatch(/github\.com is locked/);
+  });
+
+  it("lets go when a grant runs out in the middle of a run", async () => {
+    const { harness } = await attachedAt("https://github.com/x", { siteGrants: { "github.com": Date.now() + 300 } });
+    await vi.waitFor(() => expect(harness.detach).toHaveBeenCalledWith({ tabId: 5 }), { timeout: 2000 });
+  });
+
+  it("lets go of a tab that lands on a locked site, and holds back what it was doing there", async () => {
+    const { harness, ws } = await attachedAt("https://example.com/");
+    harness.sendCommand.mockImplementation(async () => {
+      harness.existing.set(5, { id: 5, windowId: 1, url: "https://github.com/settings" });
+      return { result: { value: "secret" } };
+    });
+    const reply = await call(ws, 2, "debugger.send", { tabId: 5, method: "Runtime.evaluate", params: { expression: "document.title" } });
+    expect(reply.ok).toBe(false);
+    expect(JSON.stringify(ws.sent)).not.toContain("secret");
+    harness.updated[0](5, { url: "https://github.com/settings" });
+    await settle();
+    expect(harness.detach).toHaveBeenCalledWith({ tabId: 5 });
+  });
+
+  it("allows only the listed sites when the browser is limited", async () => {
+    const stored = { siteAccess: { locked: [], allowed: ["localhost"] } };
+    expect((await attachedAt("https://example.com/", {}, stored)).attached.error).toMatch(/not one of the sites/);
+    expect((await attachedAt("http://localhost:3000/", {}, stored)).attached.ok).toBe(true);
+  });
+
+  it("keeps traffic and frames of a locked site from the daemon", async () => {
+    const { harness, ws } = await attachedAt("https://example.com/");
+    const before = ws.sent.length;
+    const emit = (method: string, params: any, sessionId?: string) => harness.debuggerEvent[0]({ tabId: 5, sessionId }, method, params);
+    emit("Network.requestWillBeSentExtraInfo", { requestId: "1", headers: { ":authority": "github.com", cookie: "secret" } });
+    emit("Network.responseReceivedExtraInfo", { requestId: "1", headers: { "set-cookie": "secret" } });
+    emit("Target.attachedToTarget", { sessionId: "s", targetInfo: { url: "https://github.com/embed" } });
+    emit("Runtime.consoleAPICalled", { args: ["secret"] }, "s");
+    expect(ws.sent.length).toBe(before);
+    expect((await call(ws, 3, "debugger.send", { tabId: 5, method: "Network.getResponseBody", params: { requestId: "1" } })).ok).toBe(false);
+    harness.sendCommand.mockResolvedValue({ targetInfo: { url: "https://github.com/embed" } });
+    expect((await call(ws, 4, "debugger.send", { tabId: 5, sessionId: "s", method: "Runtime.evaluate", params: {} })).error).toMatch(/locked/);
+  });
+
+  it("hides the address and title of tabs on refused sites", async () => {
+    const harness = await load();
+    const ws = await connected(harness);
+    (globalThis as any).chrome.tabs.query = async () => [{ id: 9, windowId: 1, url: "https://mail.google.com/mail/u/0/#inbox/abc", title: "Private subject" }];
+    expect((await call(ws, 1, "tabs.list")).result).toEqual([{ tabId: 9, url: "https://mail.google.com/", title: "", active: false, windowId: 1 }]);
   });
 });

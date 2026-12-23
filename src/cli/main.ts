@@ -118,6 +118,10 @@ Choosing the browser
 When something fails
   - "[error ... is not connected]": the extension is not reachable. Tell the user; run
     apart doctor for the steps. Do not silently switch to headless for signed-in pages.
+  - "[error ... is locked in <browser>]": the user keeps that site closed to scripts. Ask
+    them to click the apart icon and choose "Allow for 1 hour", then run the script again.
+    "[error ... is not one of the sites scripts may use]": the user limits that browser to
+    a list of sites. Tell them. Do not try to reach a refused site another way.
   - A click that "would land on" something else means an overlay is in the way: take a
     new snapshot and deal with it, or click({ force: true }) if you are sure.
 

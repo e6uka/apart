@@ -135,8 +135,10 @@ class Session {
     }
     const page = await this.attach(info.tabId, "owned", reused ? info.url : "about:blank");
     if (url !== "about:blank") {
-      await page.goto(url).catch((error) => {
-        if (!isErrorLike(error) || error.name !== "TimeoutError") throw error;
+      await page.goto(url).catch(async (error) => {
+        if (isErrorLike(error) && error.name === "TimeoutError") return;
+        if (!reused && page.url() === "about:blank") await this.closeTab(page).catch(() => undefined);
+        throw error;
       });
     }
     return page;

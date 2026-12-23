@@ -1,5 +1,7 @@
 import { SerialQueue, SingleFlight, StateMachine, TimedWaiters } from "../shared/async";
 import { SerialStore } from "./worker-helpers";
+import { SiteGuard, SiteRefusedError } from "./site-guard";
+import { browserLabel, nameFromBrands } from "../shared/browsers";
 import { isReleaseVersion } from "../shared/version";
 import { DEFAULT_PORT, PROFILE_CACHE_NAME, PROFILE_MARKER_PREFIX, PROTOCOL_VERSION, mergeRuns, type CompletedDownload, type DaemonToExt, type ExtRequest, type ExtToDaemon, type RunBrowser, type RunRecord, type TabInfo } from "../shared/protocol";
 
@@ -42,6 +44,8 @@ interface TabRecord {
 const tabs = new Map<number, TabRecord>();
 const attachFlights = new SingleFlight<number, void>();
 const tabStore = new SerialStore(chrome.storage.session, TABS_KEY, () => [...tabs]);
+
+const sites = new SiteGuard(() => void recheckTabs());
 
 function saveTabs(): void {
   tabStore.schedule();
@@ -98,6 +102,7 @@ function pruneRecentDownloads(now: number): void {
 function finishDownload(item: chrome.downloads.DownloadItem): void {
   if (downloadWaiters.size === 0 && !hasActiveTab()) return;
   const urls = [item.url, item.finalUrl].filter(Boolean);
+  if ([...urls, item.referrer].some((url) => url && sites.refusal(url))) return;
   const result = downloadResult(item);
   const now = Date.now();
   pruneRecentDownloads(now);
@@ -188,7 +193,15 @@ function send(message: ExtToDaemon): void {
   if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
 }
 
+function tabUrl(tab: chrome.tabs.Tab): string {
+  return tab.url || tab.pendingUrl || "";
+}
+
 function toInfo(tab: chrome.tabs.Tab): TabInfo {
+  if (sites.refusal(tabUrl(tab))) {
+    const origin = /^[a-z-]+:\/\/[^/]*/i.exec(tabUrl(tab))?.[0] ?? "";
+    return { tabId: tab.id ?? -1, url: origin && `${origin}/`, title: "", active: Boolean(tab.active), windowId: tab.windowId };
+  }
   return { tabId: tab.id ?? -1, url: tab.url ?? tab.pendingUrl ?? "", title: tab.title ?? "", active: Boolean(tab.active), windowId: tab.windowId };
 }
 
@@ -209,6 +222,79 @@ function assertNavigable(url: unknown): void {
   if (typeof url === "string" && RESTRICTED_ABOUT.test(url)) {
     throw new Error(`Browsers do not let extensions control ${url}; only about:blank works here. Use --headless for other about: pages.`);
   }
+}
+
+async function assertTabOpen(tabId: number): Promise<string> {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) throw new Error(`No tab with given id ${tabId}`);
+  sites.assertUrl(tabUrl(tab));
+  return tabUrl(tab);
+}
+
+async function blockTab(tabId: number, message: string): Promise<void> {
+  if (tabs.get(tabId)?.debugger !== "attached") return;
+  await detachTab(tabId);
+  send({ type: "detached", tabId, reason: "site-refused", message });
+}
+
+async function checkTab(tabId: number, url: string): Promise<void> {
+  const record = tabs.get(tabId);
+  if (!record || record.debugger === "none") return;
+  const refusal = sites.refusal(url);
+  if (!refusal) return;
+  sites.askFor(refusal);
+  await blockTab(tabId, sites.explain(refusal));
+}
+
+async function recheckTabs(): Promise<void> {
+  for (const [tabId, record] of Array.from(tabs)) {
+    if (record.debugger === "none") continue;
+    if (sites.scripted.has(tabId)) {
+      await blockTab(tabId, "Site access changed while a page script was installed, so apart let go of this tab. Run the script again.");
+      continue;
+    }
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (tab) await checkTab(tabId, tabUrl(tab));
+  }
+}
+
+async function assertSessionOpen(tabId: number, sessionId: string): Promise<string> {
+  const { targetInfo } = await chrome.debugger.sendCommand({ tabId, sessionId } as chrome.debugger.DebuggerSession, "Target.getTargetInfo") as { targetInfo: { url: string } };
+  sites.noteSession(tabId, sessionId, targetInfo.url);
+  sites.assertUrl(targetInfo.url);
+  return targetInfo.url;
+}
+
+async function learnFrames(target: chrome.debugger.DebuggerSession, tabId: number, sessionId: string | undefined): Promise<void> {
+  if (sites.knowsFrames(tabId, sessionId)) return;
+  const hasPage = await within(chrome.debugger.sendCommand(target, "Page.enable"), "Page.enable").then(() => true, (error) => {
+    if (sessionId && /wasn't found|not found|not supported/i.test(String(error?.message ?? error))) return false;
+    throw error;
+  });
+  const answer = hasPage ? await within(chrome.debugger.sendCommand(target, "Page.getFrameTree"), "Page.getFrameTree") as { frameTree?: Record<string, any> } | undefined : undefined;
+  sites.noteFrameTree(tabId, sessionId, answer?.frameTree);
+}
+
+async function sendCommand(tabId: number, sessionId: string | undefined, method: string, params: Record<string, any>): Promise<unknown> {
+  sites.assertCommand(method, params);
+  sites.assertRequest(tabId, params);
+  const target: chrome.debugger.DebuggerSession = sessionId ? { tabId, sessionId } : { tabId };
+  const leavesPage = /^(?:Page\.(?:navigate|reload|navigateToHistoryEntry|getNavigationHistory|handleJavaScriptDialog|enable)|Target\.setAutoAttach)$/.test(method);
+  const check = async () => {
+    const tabAddress = await assertTabOpen(tabId);
+    const address = sessionId ? await assertSessionOpen(tabId, sessionId) : tabAddress;
+    if (!leavesPage) {
+      await learnFrames(target, tabId, sessionId);
+      sites.assertFrames(tabId, sessionId);
+    }
+    return address;
+  };
+  const address = await check();
+  const result = await chrome.debugger.sendCommand(target, method, sites.prepare(tabId, method, params, address));
+  await check().catch((error) => {
+    if (error instanceof SiteRefusedError) throw error;
+  });
+  return sites.cleanResult(method, result);
 }
 
 async function pickWindowId(): Promise<number> {
@@ -275,6 +361,7 @@ async function findReusableTab(url: string, windowId: number, agent: string | un
 function attachTab(tabId: number, requester: WebSocket): Promise<void> {
   const start = (): Promise<void> => {
     setDebugger(tabId, "attaching");
+    sites.forget(tabId);
     return chrome.debugger.attach({ tabId }, "1.3").then(async () => {
       if (socket !== requester) {
         setDebugger(tabId, "none");
@@ -306,6 +393,7 @@ async function detachTab(tabId: number): Promise<void> {
   await attachFlights.get(tabId)?.catch(() => undefined);
   if (!tabs.has(tabId) || tabs.get(tabId)?.debugger === "none") return;
   setDebugger(tabId, "none");
+  sites.forget(tabId);
   await chrome.debugger.detach({ tabId }).catch(() => undefined);
 }
 
@@ -356,6 +444,7 @@ const tabsRestored = (async () => {
 
 async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unknown> {
   const params = (request.params ?? {}) as Record<string, any>;
+  await sites.ready;
   switch (request.method) {
     case "tabs.list": {
       return (await chrome.tabs.query({})).filter((tab) => tab.id !== undefined).map((tab) => {
@@ -373,6 +462,7 @@ async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unkn
     case "tabs.create": {
       const url = String(params.url ?? "about:blank");
       assertNavigable(url);
+      sites.assertUrl(url);
       const windowId = await pickWindowId();
       const [previous] = await within(chrome.tabs.query({ active: true, windowId }), "tabs.query").catch(() => [] as chrome.tabs.Tab[]);
       const tab = await within(chrome.tabs.create({ url, active: true, windowId }), "tabs.create", 15000);
@@ -384,6 +474,7 @@ async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unkn
     case "tabs.reuse": {
       const url = String(params.url ?? "");
       assertNavigable(url);
+      sites.assertUrl(url);
       const windowId = await pickWindowId();
       const agent = typeof params.agent === "string" && params.agent ? params.agent : undefined;
       const tab = await findReusableTab(url, windowId, agent);
@@ -417,21 +508,26 @@ async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unkn
       return true;
     }
     case "debugger.attach":
+      await assertTabOpen(Number(params.tabId));
       await attachTab(Number(params.tabId), requester);
+      await assertTabOpen(Number(params.tabId)).catch(async (error) => {
+        await detachTab(Number(params.tabId));
+        throw error;
+      });
       return true;
     case "debugger.detach":
       await detachTab(Number(params.tabId));
       return true;
     case "debugger.send": {
       if (params.method === "Page.navigate") assertNavigable((params.params as { url?: unknown } | undefined)?.url);
-      const target: chrome.debugger.DebuggerSession = typeof params.sessionId === "string" ? { tabId: Number(params.tabId), sessionId: params.sessionId } : { tabId: Number(params.tabId) };
-      return chrome.debugger.sendCommand(target, String(params.method), params.params ?? {});
+      return sendCommand(Number(params.tabId), typeof params.sessionId === "string" ? params.sessionId : undefined, String(params.method), (params.params ?? {}) as Record<string, any>);
     }
     case "downloads.enable":
       if (!chrome.downloads) throw new Error("Reload the apart extension in chrome://extensions so it can save downloads.");
       return { mode: "relay" };
     case "downloads.expect":
       if (!chrome.downloads) throw new Error("Reload the apart extension in chrome://extensions so it can save downloads.");
+      sites.assertUrl(String(params.url));
       return expectDownload(String(params.url), Number(params.timeoutMs) || 600000);
     default:
       throw new Error(`Unsupported method: ${String(request.method)}`);
@@ -446,6 +542,7 @@ async function handleMessage(ws: WebSocket, message: DaemonToExt): Promise<void>
   if ("type" in message) {
     if (message.type === "ping") reply(ws, { type: "pong" });
     else if (message.type === "welcome") {
+      sites.named(browserLabel(message.browser ?? nameFromBrands(brands())));
       await chrome.storage.local.set({ daemon: message.daemon, browser: message.browser ?? null, current: null });
       if (socket !== ws) return;
       retryAttempt = 0;
@@ -608,6 +705,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) void connect("auto");
 });
 chrome.storage.onChanged.addListener((changes, area) => {
+  sites.changed(changes, area);
   if (area !== "local") return;
   if (changes.port || changes.browserName) reconnect();
   const clearedAt = changes.historyClearedAt?.newValue;
@@ -632,7 +730,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return false;
 });
 chrome.debugger.onEvent.addListener((source, method, params) => {
-  if (source.tabId !== undefined) send({ type: "event", tabId: source.tabId, ...(source.sessionId ? { sessionId: source.sessionId } : {}), method, params });
+  if (source.tabId === undefined || !sites.allowsEvent({ tabId: source.tabId, sessionId: source.sessionId }, method, (params ?? {}) as Record<string, any>)) return;
+  const frame = method === "Page.frameNavigated" && !source.sessionId ? (params as { frame?: { parentId?: string; url?: string } }).frame : undefined;
+  if (frame && !frame.parentId && sites.refusal(String(frame.url ?? ""))) {
+    void checkTab(source.tabId, String(frame.url));
+    return;
+  }
+  send({ type: "event", tabId: source.tabId, ...(source.sessionId ? { sessionId: source.sessionId } : {}), method, params });
 });
 chrome.downloads?.onChanged.addListener((delta) => {
   if (delta.state?.current !== "complete" && delta.state?.current !== "interrupted") return;
@@ -643,9 +747,14 @@ chrome.downloads?.onChanged.addListener((delta) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId === undefined) return;
   setDebugger(source.tabId, "none");
+  sites.forget(source.tabId);
   send({ type: "detached", tabId: source.tabId, reason });
 });
+chrome.tabs.onUpdated.addListener((tabId, change) => {
+  if (change.url) void checkTab(tabId, change.url);
+});
 chrome.tabs.onRemoved.addListener((tabId) => {
+  sites.forget(tabId);
   dropTab(tabId);
 });
 

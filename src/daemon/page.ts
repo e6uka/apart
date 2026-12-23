@@ -1712,7 +1712,10 @@ export class Page {
         break;
       case "__detached":
         if (params.reason === "target_closed" && !this.bridge.headless && this.phase === "live") void this.recover(true);
-        else this.teardown("detached");
+        else if (typeof params.message === "string") {
+          this.blockedReason = params.message;
+          this.teardown("blocked");
+        } else this.teardown("detached");
         break;
     }
   }

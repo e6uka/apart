@@ -14,3 +14,11 @@ main { padding: 0 16px 16px; }
 .recent-row .error { margin-top: 4px; font-size: 13px; color: var(--error); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .recent-empty { padding: 12px 14px; border-radius: var(--radius-card); background: var(--surface-sunk); color: var(--muted); }
 .recent-empty code { color: var(--text); }
+.sites { margin-top: 20px; }
+.site-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
+.site-row:first-child { border-top: 0; }
+.site-row > span { min-width: 0; }
+.site-row strong { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.site-row span span { color: var(--muted); font-size: 13px; }
+.site-row .button { flex: none; }
+.sites-message:not(:empty) { font-size: 13px; color: var(--error); }
