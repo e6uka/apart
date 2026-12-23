@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import { EventEmitter } from "node:events";
-import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createServer, type Server } from "node:http";
 import path from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
 import type { BrowserBackend, TabEvent } from "./backend";
 import { PendingRequests } from "../shared/async";
 import { safeEmit } from "./events";
+import type { NativeLink } from "./native-link";
 import { isProfileId, lastUsedProfileDir, ProfileNames, userDataDirFromArgs, type PeerInfo } from "./profiles";
 import { browserLabel, isExtensionBrowserName, nameFromBrands, nameFromProcess } from "../shared/browsers";
 import {
@@ -45,17 +46,25 @@ function run(command: string, args: string[]): Promise<string> {
   });
 }
 
+type Link = WebSocket | NativeLink;
+
+export async function identifyProcess(pid: number): Promise<PeerInfo | null> {
+  if (process.platform === "win32") return null;
+  const executable = (await run("ps", ["-p", String(pid), "-o", "comm="])).trim();
+  const browser = executable ? nameFromProcess(executable) : null;
+  if (!browser) return null;
+  const userDataDir = userDataDirFromArgs((await run("ps", ["-ww", "-p", String(pid), "-o", "args="])).trim());
+  const app = process.platform === "darwin" ? executable.match(/^(.*?\.app)\//)?.[1] : await fs.readlink(`/proc/${pid}/exe`).catch(() => undefined);
+  return { browser, ...(userDataDir ? { userDataDir } : {}), ...(app ? { app } : {}) };
+}
+
 export async function identifyPeer(remotePort: number | undefined): Promise<PeerInfo | null> {
   if (!remotePort || process.platform === "win32") return null;
   const listing = await run("lsof", ["-nP", `-iTCP:${remotePort}`, "-sTCP:ESTABLISHED", "-Fp"]);
   const pids = listing.split("\n").filter((line) => line.startsWith("p")).map((line) => Number(line.slice(1))).filter((pid) => pid && pid !== process.pid);
   for (const pid of pids) {
-    const executable = (await run("ps", ["-p", String(pid), "-o", "comm="])).trim();
-    const browser = executable ? nameFromProcess(executable) : null;
-    if (!browser) continue;
-    const userDataDir = userDataDirFromArgs((await run("ps", ["-ww", "-p", String(pid), "-o", "args="])).trim());
-    const app = process.platform === "darwin" ? executable.match(/^(.*?\.app)\//)?.[1] : await fs.readlink(`/proc/${pid}/exe`).catch(() => undefined);
-    return { browser, ...(userDataDir ? { userDataDir } : {}), ...(app ? { app } : {}) };
+    const peer = await identifyProcess(pid);
+    if (peer) return peer;
   }
   return null;
 }
@@ -67,7 +76,7 @@ export class ExtensionConnection extends EventEmitter implements BrowserBackend 
   constructor(
     readonly name: string,
     readonly version: string,
-    private readonly ws: WebSocket,
+    private readonly ws: Link,
     readonly store = false,
     readonly family = name,
     readonly profileDir?: string,
@@ -203,7 +212,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
       res.end();
     });
     this.wss = new WebSocketServer({ server: this.http, path: "/ext" });
-    this.wss.on("connection", (ws, req) => this.accept(ws, req));
+    this.wss.on("connection", (ws, req) => this.accept(ws, req.headers.origin, () => this.identify(req.socket.remotePort)));
     this.wss.on("error", () => undefined);
     await new Promise<void>((resolve, reject) => {
       this.http!.once("error", reject);
@@ -265,12 +274,18 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     safeEmit(this, event, args, (error) => this.log(`a "${event}" listener failed: ${error instanceof Error ? error.message : String(error)}`));
   }
 
-  private accept(ws: WebSocket, req: IncomingMessage): void {
+  acceptNative(link: NativeLink, origin: unknown, pid: unknown): void {
+    const browserPid = typeof pid === "number" && Number.isInteger(pid) && pid > 1 ? pid : null;
+    this.accept(link, typeof origin === "string" ? origin.replace(/\/$/, "") : undefined, async () => (browserPid ? identifyProcess(browserPid) : null));
+  }
+
+  private accept(link: Link, origin: string | undefined, identify: () => Promise<PeerInfo | null>): void {
+    const ws = link as WebSocket;
     if (this.closed) {
       ws.close(1001, "daemon shutting down");
       return;
     }
-    if (!req.headers.origin || !this.allowedOrigins.has(req.headers.origin)) {
+    if (!origin || !this.allowedOrigins.has(origin)) {
       ws.close(4003, "origin not allowed");
       return;
     }
@@ -295,7 +310,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
         }
         clearTimeout(helloTimer);
         state = "registering";
-        this.register(ws, req, message, ++this.helloCount).then((registered) => {
+        this.register(ws, origin, identify, message, ++this.helloCount).then((registered) => {
           if (state !== "registering") return;
           connection = registered;
           state = registered ? "registered" : "closed";
@@ -324,8 +339,8 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     ws.on("error", () => {});
   }
 
-  private async register(ws: WebSocket, req: IncomingMessage, hello: ExtHello, sequence: number): Promise<ExtensionConnection | null> {
-    const peer = await this.peer(req, hello);
+  private async register(ws: WebSocket, origin: string, identify: () => Promise<PeerInfo | null>, hello: ExtHello, sequence: number): Promise<ExtensionConnection | null> {
+    const peer = await this.peer(identify, hello);
     const chosen = isExtensionBrowserName(hello.name) ? hello.name : undefined;
     const matched = isProfileId(hello.profile) ? await this.profiles.match(hello.profile, peer, chosen).catch(() => null) : null;
     const name = isExtensionBrowserName(hello.name) ? hello.name : matched?.name ?? peer.browser;
@@ -339,7 +354,7 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
       ws.close(1012, "replaced by newer connection");
       return null;
     }
-    const connection = new ExtensionConnection(name, hello.extensionVersion, ws, STORE_EXTENSION_IDS.some((id) => req.headers.origin === `chrome-extension://${id}`), peer.browser, matched?.profileDir, sequence);
+    const connection = new ExtensionConnection(name, hello.extensionVersion, ws, STORE_EXTENSION_IDS.some((id) => origin === `chrome-extension://${id}`), peer.browser, matched?.profileDir, sequence);
     ws.send(JSON.stringify({ type: "welcome", daemon: this.info, browser: name }));
     if (previous) {
       this.connections.delete(name);
@@ -351,8 +366,8 @@ export class ExtensionBridge extends EventEmitter implements BrowserBackend {
     return connection;
   }
 
-  private async peer(req: IncomingMessage, hello: ExtHello): Promise<PeerInfo> {
-    return (await this.identify(req.socket.remotePort).catch(() => null)) ?? { browser: nameFromBrands(hello.brands) };
+  private async peer(identify: () => Promise<PeerInfo | null>, hello: ExtHello): Promise<PeerInfo> {
+    return (await identify().catch(() => null)) ?? { browser: nameFromBrands(hello.brands) };
   }
 
   private dispatch(connection: ExtensionConnection, message: ExtToDaemon): void {

@@ -1,5 +1,6 @@
 import { SerialQueue, SingleFlight, StateMachine, TimedWaiters } from "../shared/async";
 import { SerialStore } from "./worker-helpers";
+import { NATIVE_KEY, NativeLink, OPEN, type Link } from "./native-link";
 import { SiteGuard, SiteRefusedError } from "./site-guard";
 import { browserLabel, nameFromBrands } from "../shared/browsers";
 import { isReleaseVersion } from "../shared/version";
@@ -11,7 +12,7 @@ const GROUP_TITLE = "apart";
 type ConnState = "idle" | "probing" | "connecting" | "open" | "welcomed" | "backoff" | "replaced" | "rejected";
 type ConnectOrigin = "auto" | "user";
 
-let socket: WebSocket | null = null;
+let socket: Link | null = null;
 let connecting: Promise<void> | null = null;
 const storageQueue = new SerialQueue();
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -190,7 +191,7 @@ function brands(): string[] {
 }
 
 function send(message: ExtToDaemon): void {
-  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+  if (socket?.readyState === OPEN) socket.send(JSON.stringify(message));
 }
 
 function tabUrl(tab: chrome.tabs.Tab): string {
@@ -358,7 +359,7 @@ async function findReusableTab(url: string, windowId: number, agent: string | un
     .sort((a, b) => (b.lastAccessed ?? 0) - (a.lastAccessed ?? 0))[0] ?? null;
 }
 
-function attachTab(tabId: number, requester: WebSocket): Promise<void> {
+function attachTab(tabId: number, requester: Link): Promise<void> {
   const start = (): Promise<void> => {
     setDebugger(tabId, "attaching");
     sites.forget(tabId);
@@ -442,7 +443,7 @@ const tabsRestored = (async () => {
   await chrome.storage.session.remove(["tabState", "keptTabs"]).catch(() => undefined);
 })().catch(() => undefined);
 
-async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unknown> {
+async function dispatch(request: ExtRequest, requester: Link): Promise<unknown> {
   const params = (request.params ?? {}) as Record<string, any>;
   await sites.ready;
   switch (request.method) {
@@ -534,11 +535,11 @@ async function dispatch(request: ExtRequest, requester: WebSocket): Promise<unkn
   }
 }
 
-function reply(ws: WebSocket, message: ExtToDaemon): void {
-  if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(message));
+function reply(ws: Link, message: ExtToDaemon): void {
+  if (ws.readyState === OPEN) ws.send(JSON.stringify(message));
 }
 
-async function handleMessage(ws: WebSocket, message: DaemonToExt): Promise<void> {
+async function handleMessage(ws: Link, message: DaemonToExt): Promise<void> {
   if ("type" in message) {
     if (message.type === "ping") reply(ws, { type: "pong" });
     else if (message.type === "welcome") {
@@ -587,7 +588,7 @@ function connect(origin: ConnectOrigin): Promise<void> {
   return tabsRestored.then(() => {
     if (origin === "auto" && conn.is("replaced")) return;
     if (connecting) return connecting;
-    if (conn.is("connecting", "open", "welcomed")) return;
+    if (conn.is("connecting", "open", "welcomed") || (conn.is("backoff") && socket)) return;
     connecting = openSocket().finally(() => {
       connecting = null;
     });
@@ -608,7 +609,7 @@ async function daemonAnswers(port: number): Promise<boolean> {
   }
 }
 
-function dropSocket(ws: WebSocket, next: ConnState, detail: string): boolean {
+function dropSocket(ws: Link, next: ConnState, detail: string): boolean {
   if (socket !== ws) return false;
   socket = null;
   clearHandshake();
@@ -623,31 +624,64 @@ function dropSocket(ws: WebSocket, next: ConnState, detail: string): boolean {
 async function openSocket(): Promise<void> {
   conn.enter("probing");
   clearRetry();
+  let native: boolean;
   let port: number;
   let answers: boolean;
   let generation: number;
   do {
     generation = settingsGeneration;
+    native = await nativeLinkOn();
     port = await getPort();
-    answers = await daemonAnswers(port);
+    answers = !native && await daemonAnswers(port);
   } while (generation !== settingsGeneration);
+  if (native) {
+    openNative();
+    return;
+  }
   if (!answers) {
     void chrome.storage.local.set({ current: null });
     scheduleRetry();
     conn.enter("backoff", `No daemon answered on port ${port}.`);
     return;
   }
-  const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/ext`) as Link;
   socket = ws;
   conn.enter("connecting");
+  useLink(ws, `The daemon on port ${port} did not finish the handshake.`, `No daemon answered on port ${port}.`);
+}
+
+async function nativeLinkOn(): Promise<boolean> {
+  const { [NATIVE_KEY]: on } = await chrome.storage.local.get(NATIVE_KEY);
+  return on === true;
+}
+
+function openNative(): void {
+  const link = new NativeLink();
+  socket = link;
+  conn.enter("connecting");
+  useLink(link, "apart did not finish the handshake.", "apart is not running.");
+  link.onwaiting = () => {
+    if (socket !== link) return;
+    clearHandshake();
+    conn.enter("backoff", "apart is not running yet. It starts with the next script.");
+  };
+}
+
+function startHandshake(ws: Link, timeoutText: string): void {
+  clearHandshake();
   handshakeTimer = setTimeout(() => {
-    if (!dropSocket(ws, "backoff", `The daemon on port ${port} did not finish the handshake.`)) return;
+    if (!dropSocket(ws, "backoff", timeoutText)) return;
     ws.close();
     scheduleRetry();
   }, HANDSHAKE_TIMEOUT_MS);
+}
+
+function useLink(ws: Link, timeoutText: string, lostText: string): void {
+  startHandshake(ws, timeoutText);
   ws.onopen = () => {
     if (socket !== ws) return;
     conn.enter("open");
+    if (ws instanceof NativeLink) startHandshake(ws, timeoutText);
     void Promise.all([historyClearedAt(), chosenName(), markedProfileId().catch(() => undefined)]).then(([clearedAt, name, profile]) => {
       if (socket !== ws) return;
       ws.send(JSON.stringify({
@@ -673,7 +707,7 @@ async function openSocket(): Promise<void> {
   };
   ws.onclose = (event) => {
     const next: ConnState = event.code === 1012 ? "replaced" : event.code === 4003 ? "rejected" : "backoff";
-    if (!dropSocket(ws, next, event.reason || `No daemon answered on port ${port}.`)) return;
+    if (!dropSocket(ws, next, event.reason || lostText)) return;
     if (next === "backoff") scheduleRetry();
   };
   ws.onerror = () => undefined;
@@ -707,7 +741,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 chrome.storage.onChanged.addListener((changes, area) => {
   sites.changed(changes, area);
   if (area !== "local") return;
-  if (changes.port || changes.browserName) reconnect();
+  if (changes.port || changes.browserName || changes[NATIVE_KEY]) reconnect();
   const clearedAt = changes.historyClearedAt?.newValue;
   if (typeof clearedAt === "number") send({ type: "clear-history", before: clearedAt });
 });
@@ -717,7 +751,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
   if (message?.type === "apart:set-default-browser" || message?.type === "apart:set-keep-tabs" || message?.type === "apart:set-overlay") {
-    if (socket?.readyState !== WebSocket.OPEN) {
+    if (socket?.readyState !== OPEN) {
       sendResponse({ ok: false, error: "apart is not connected" });
       return false;
     }

@@ -10,7 +10,7 @@ apart has no servers, no accounts, no analytics and no tracking. Nothing it hand
 
 ## What the extension does
 
-The extension connects to the apart daemon, a program you install and run on the same computer, at `ws://127.0.0.1:27170` (or the port you choose). It connects to nothing else. When a script you run in your terminal asks it to, the extension opens tabs, controls them through Chrome's `chrome.debugger` API and passes the results (page text, screenshots, the outcome of each command) back to the daemon on your computer.
+The extension connects to the apart daemon, a program you install and run on the same computer, at `ws://127.0.0.1:27170` (or the port you choose). If you turn on the private connection in Settings, the browser starts apart's helper on your computer and the extension talks to that instead of the port. It connects to nothing else. When a script you run in your terminal asks it to, the extension opens tabs, controls them through Chrome's `chrome.debugger` API and passes the results (page text, screenshots, the outcome of each command) back to the daemon on your computer.
 
 The extension only controls tabs that a script opened, in the "apart" tab group, or a tab you explicitly handed to a script. When the script ends, the tabs it opened stay in that group for the next run to reuse, or close if you turn that off in Settings.
 
@@ -33,6 +33,7 @@ On your computer, the apart command line tool keeps:
 - A log at `~/.apart/logs/daemon.log`.
 - A folder for each of the last 50 runs under `~/.apart/runs/`, holding any files the script wrote there, such as screenshots.
 - The same run history as the extension, in `~/.apart/history.json`, so headless runs can show in the extension later.
+- After `apart setup`, the private connection's helper in `~/.apart/native-host/`, and a small file (on Windows, a registry entry) that tells each browser where it is.
 - Your default browser and tab setting, in `~/.apart/config.json`.
 - When it last checked for a new version, what it found, and when it last told you, in `~/.apart/update-check.json`.
 - If you use headless runs, a separate Chrome profile in `~/.apart/headless-profile/`. Like any Chrome profile, it keeps cookies and cache from the sites headless runs visit. It is never your own profile.

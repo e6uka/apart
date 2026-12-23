@@ -10,6 +10,8 @@ import { findChrome } from "../daemon/headless";
 import { browserLabel, HEADLESS, MAC_APPS, WINDOWS_APPS, windowsInstallPaths } from "../shared/browsers";
 import { isBrowser, readConfig, writeConfig } from "../shared/config";
 import { APART_HOME, HEADLESS_PROFILE_DIR, IS_WINDOWS, LOG_DIR, daemonEndpoint } from "../shared/paths";
+import { installNativeHost, nativeHostInstalled } from "../daemon/native-install";
+import { runNativeHost } from "./native-host";
 import { acquireLock, type Lock } from "./lock";
 import { pollUntil } from "./poll";
 import { createStyle, extensionsPage, formatUptime, MARK, tilde, type Style } from "./style";
@@ -672,6 +674,7 @@ async function commandDoctor(flags: Map<string, string | true>): Promise<number>
   if (headlessChrome) browsers.checks.push({ status: "ok", label: "Headless", detail: `${headlessName(headlessChrome)}, profile ${tilde(HEADLESS_PROFILE_DIR)}` });
   else browsers.checks.push({ status: config.defaultBrowser === HEADLESS ? "problem" : "info", label: "Headless", detail: "no Chrome found", fix: findChromeFix });
 
+  optional.checks.push({ status: nativeHostInstalled() ? "ok" : "info", label: "Private link", detail: nativeHostInstalled() ? "helper installed; turn it on in the extension's Settings" : "helper not installed   `apart setup`" });
   const gstackTarget = IS_WINDOWS ? undefined : await fs.realpath(GSTACK_LINK).catch(() => null);
   if (gstackTarget === undefined) optional.checks.push({ status: "info", label: "gstack", detail: "not available on Windows" });
   else if (gstackTarget === self) optional.checks.push({ status: "ok", label: "gstack", detail: `linked at ${tilde(GSTACK_LINK)}` });
@@ -817,6 +820,10 @@ async function commandSetup(flags: Map<string, string | true>): Promise<number> 
   const current = browser ?? config.defaultBrowser;
   if (interactive && browser !== undefined) console.log("");
   console.log(`${ok(bold(MARK.ok))} Default browser: ${browserLabel(current)}`);
+  await installNativeHost({ script: await fs.realpath(SCRIPT_PATH) }).then(
+    (names) => names.length && console.log(`${ok(bold(MARK.ok))} Private connection available ${dim(`· turn it on in the extension's Settings (${names.map(browserLabel).join(", ")})`)}`),
+    (error) => console.log(`${dim(MARK.info)} Could not install the private connection helper: ${error instanceof Error ? error.message : String(error)}`),
+  );
   if (flags.has("gstack")) {
     const result = await linkGstack();
     console.log(result.startsWith("linked") ? `${ok(bold(MARK.ok))} ${result}` : `${dim(MARK.info)} ${result}`);
@@ -961,6 +968,10 @@ async function commandUpdate(): Promise<number> {
 }
 
 async function main(): Promise<number> {
+  if (process.argv[2] === "native-host") {
+    await runNativeHost({ origin: process.argv[3] ?? "", browserPid: process.ppid, endpoint: daemonEndpoint, input: process.stdin, output: process.stdout });
+    return 0;
+  }
   const { positional, flags } = parseFlags(process.argv.slice(2));
   const command = positional.shift();
   if (flags.has("version") || command === "version") {

@@ -1,6 +1,7 @@
 import { HEADLESS, isExtensionBrowserName } from "../shared/browsers";
 import { DEFAULT_PORT, type RunBrowser } from "../shared/protocol";
 import { bindStatusActions, browserLabel, connectionState, createSetting, errorText, escapeHtml, icon, onStateChange, readState, renderStatusCard, setBusy, type ExtensionState } from "./ui/common";
+import { bindNativeSetting } from "./ui/native-setting";
 import { bindSiteSettings } from "./ui/site-settings";
 
 const statusRoot = document.getElementById("status") as HTMLElement;
@@ -366,6 +367,7 @@ form.addEventListener("submit", async (event) => {
 
 paintClearRow();
 bindSiteSettings();
+bindNativeSetting();
 bindStatusActions(statusRoot);
 onStateChange(() => void render());
 void render();

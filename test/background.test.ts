@@ -344,4 +344,62 @@ describe("extension worker", () => {
     (globalThis as any).chrome.tabs.query = async () => [{ id: 9, windowId: 1, url: "https://mail.google.com/mail/u/0/#inbox/abc", title: "Private subject" }];
     expect((await call(ws, 1, "tabs.list")).result).toEqual([{ tabId: 9, url: "https://mail.google.com/", title: "", active: false, windowId: 1 }]);
   });
+
+  const fakePort = () => {
+    const port = { messages: [] as any[], receive: (_frame: any) => undefined as void, drop: () => undefined as void, disconnect: () => undefined, postMessage: (message: any) => { port.messages.push(message); }, onMessage: { addListener: (fn: any) => { port.receive = fn; } }, onDisconnect: { addListener: (fn: any) => { port.drop = fn; } } };
+    return port;
+  };
+
+  it("uses only the private connection once it is on, even when it is lost or missing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const ports: ReturnType<typeof fakePort>[] = [];
+    const harness = await load({}, { nativeLink: true });
+    (globalThis as any).chrome.runtime.connectNative = () => {
+      const port = fakePort();
+      ports.push(port);
+      return port;
+    };
+    await settle();
+    expect(ports).toHaveLength(1);
+    ports[0].receive({ s: "waiting" });
+    await settle();
+    expect(harness.local.status.state).toBe("disconnected");
+    harness.onMessage[0]({ type: "apart:connect" }, {}, () => undefined);
+    await settle();
+    expect(ports).toHaveLength(1);
+    ports[0].receive({ s: "up" });
+    await settle();
+    ports[0].receive({ d: '{"type":"welcome","daemon":{},' , more: true });
+    ports[0].receive({ d: '"browser":"dia"}' });
+    await settle();
+    expect(harness.local.status.state).toBe("connected");
+    ports[0].drop();
+    harness.onMessage[0]({ type: "apart:connect" }, {}, () => undefined);
+    await settle();
+    expect(ports).toHaveLength(2);
+    (globalThis as any).chrome.runtime.connectNative = () => { throw new Error("no permission"); };
+    ports[1].drop();
+    harness.onMessage[0]({ type: "apart:connect" }, {}, () => undefined);
+    await settle();
+    expect(FakeSocket.instances).toHaveLength(0);
+  });
+
+  it("does not open the port when the private connection is turned on while it was connecting", async () => {
+    const harness = await load();
+    let answer: (value: unknown) => void = () => undefined;
+    (globalThis as any).fetch = () => new Promise((resolve) => { answer = resolve; });
+    const port = fakePort();
+    (globalThis as any).chrome.runtime.connectNative = () => port;
+    harness.onMessage[0]({ type: "apart:connect" }, {}, () => undefined);
+    await vi.waitFor(() => expect(answer.name).not.toBe("answer"));
+    const opened = FakeSocket.instances.length;
+    harness.local.nativeLink = true;
+    for (const listener of harness.onChanged) (listener as any)({ nativeLink: { newValue: true } }, "local");
+    answer({});
+    await settle();
+    expect(FakeSocket.instances).toHaveLength(opened);
+    port.receive({ s: "up" });
+    await settle();
+    expect(port.messages.some((message) => String(message.d).includes('"hello"'))).toBe(true);
+  });
 });

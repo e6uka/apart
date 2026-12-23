@@ -61,10 +61,11 @@ export interface ExtensionState {
   keepTabs: boolean | null;
   overlay: boolean | null;
   latestVersion: string | null;
+  nativeLink: boolean;
 }
 
 export async function readState(): Promise<ExtensionState> {
-  const stored = await chrome.storage.local.get(["status", "daemon", "current", "runs", "port", "defaultBrowser", "keepTabs", "overlay", "browser", "browsers", "families", "browserName", "latestVersion"]);
+  const stored = await chrome.storage.local.get(["status", "daemon", "current", "runs", "port", "defaultBrowser", "keepTabs", "overlay", "browser", "browsers", "families", "browserName", "latestVersion", "nativeLink"]);
   return {
     status: (stored.status as ExtensionState["status"]) ?? null,
     daemon: (stored.daemon as DaemonInfo) ?? null,
@@ -79,6 +80,7 @@ export async function readState(): Promise<ExtensionState> {
     keepTabs: typeof stored.keepTabs === "boolean" ? stored.keepTabs : null,
     overlay: typeof stored.overlay === "boolean" ? stored.overlay : null,
     latestVersion: isReleaseVersion(stored.latestVersion) ? stored.latestVersion : null,
+    nativeLink: stored.nativeLink === true,
   };
 }
 
@@ -202,14 +204,16 @@ export function renderStatusCard(root: HTMLElement, state: ExtensionState, optio
   view.kind = kind;
   const copy = kind === "running" && state.keepTabs === false
     ? { ...COPY.running, body: "Tabs it opens appear in the pink apart group and close when it finishes." }
-    : COPY[kind];
+    : kind === "disconnected" && state.nativeLink
+      ? { ...COPY.disconnected, body: `The private connection is on. ${escapeHtml(state.status?.detail ?? "")}` }
+      : COPY[kind];
   root.dataset.state = kind;
   root.classList.toggle("settled", previous !== undefined && previous !== kind && (kind === "connected" || kind === "running"));
   const tabIcon = kind === "running" ? icon("loader") : kind === "connected" ? icon("check") : kind === "loading" ? "" : icon("alert");
   const port = state.daemon?.port ?? state.port ?? 27170;
   let extra = "";
   if (kind === "connected" || kind === "running") {
-    const facts = [`<dt>Daemon</dt><dd>${escapeHtml(state.daemon?.version ?? "unknown")}</dd>`, `<dt>Port</dt><dd>${port}</dd>`];
+    const facts = [`<dt>Daemon</dt><dd>${escapeHtml(state.daemon?.version ?? "unknown")}</dd>`, state.nativeLink ? "<dt>Connection</dt><dd>private</dd>" : `<dt>Port</dt><dd>${port}</dd>`];
     if (state.browser) facts.unshift(`<dt>Name</dt><dd>${escapeHtml(state.browser)}</dd>`);
     if (kind === "running" && state.current) facts.unshift(`<dt>Started</dt><dd>${escapeHtml(relativeTime(state.current.startedAt))}</dd>`);
     if (!options.compact) facts.push(`<dt>Extension</dt><dd>${escapeHtml(chrome.runtime.getManifest().version)}</dd>`);
