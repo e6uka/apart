@@ -300,7 +300,11 @@ describe("extension worker", () => {
   });
 
   it("lets go when a grant runs out in the middle of a run", async () => {
-    const { harness } = await attachedAt("https://github.com/x", { siteGrants: { "github.com": Date.now() + 300 } });
+    const { harness, attached } = await attachedAt("https://github.com/x", { siteGrants: { "github.com": Date.now() + 60000 } });
+    expect(attached.ok).toBe(true);
+    const siteGrants = { "github.com": Date.now() + 300 };
+    harness.session.siteGrants = siteGrants;
+    for (const listener of harness.onChanged) (listener as any)({ siteGrants: { newValue: siteGrants } }, "session");
     await vi.waitFor(() => expect(harness.detach).toHaveBeenCalledWith({ tabId: 5 }), { timeout: 2000 });
   });
 

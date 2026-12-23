@@ -10,6 +10,7 @@ import { ExtensionBridge } from "../src/daemon/bridge";
 import { launcherText, registerIn, writeLauncher } from "../src/daemon/native-install";
 import { NativeLink } from "../src/daemon/native-link";
 import { FrameJoiner, frames, HOST_CHUNK_CHARS, LineSplitter, NATIVE_HOST, type NativeFrame } from "../src/shared/native";
+import { IS_WINDOWS, newPipeName } from "../src/shared/paths";
 import { EXTENSION_ORIGIN, PROTOCOL_VERSION } from "../src/shared/protocol";
 
 const temp = () => mkdtempSync(path.join(os.tmpdir(), "apart-native-"));
@@ -43,7 +44,7 @@ describe("private connection", () => {
 
   async function start(origin = EXTENSION_ORIGIN) {
     const bridge = new ExtensionBridge(0, EXTENSION_ORIGIN);
-    const endpoint = path.join(temp(), "d.sock");
+    const endpoint = IS_WINDOWS ? newPipeName() : path.join(temp(), "d.sock");
     const server = net.createServer((socket) => {
       socket.setEncoding("utf8");
       const splitter = new LineSplitter();
